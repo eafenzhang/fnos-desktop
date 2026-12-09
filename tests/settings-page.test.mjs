@@ -718,3 +718,42 @@ test('白名单：两套入口共用 commitOrigins，不再各写一套写盘逻
   assert.ok(!PAGE.includes('commitPatch({ mods: { enabledOrigins'), '旧 toggle 直写路径必须删除');
   assert.ok(PAGE.includes('adoptConfig(res.config)'), '写完必须采纳宿主返回值（去重/小写/并入 nasUrl）');
 });
+
+// ---------- F-C：连接测试四阶段面板 ----------
+
+test('F-C：TLS 失败时 DNS/TCP 标「通过（隐含）」，HTTP 标「未执行」', () => {
+  const rows = page.connectionStages({ ok: false, stage: 'tls', message: 'TLS 握手失败' });
+  assert.deepEqual(rows.map((r) => [r.key, r.state]),
+    [['dns', 'implied'], ['tcp', 'implied'], ['tls', 'fail'], ['http', 'skipped']]);
+  assert.equal(page.CONN_STATE_LABELS[rows[0].state], '通过（隐含）');
+  assert.notEqual(rows[0].state, 'skipped', '隐含通过不得渲染成未执行（回归锁）');
+  assert.equal(rows[0].note, '未单独探测');
+  assert.ok(rows[2].note.includes('自签证书'), '失败阶段要给下一步');
+});
+
+test('F-C：成功 / HTTP 失败 / DNS 失败的阶段展开', () => {
+  assert.deepEqual(page.connectionStages({ ok: true, stage: 'http', latencyMs: 12 }).map((r) => r.state),
+    ['pass', 'pass', 'pass', 'pass']);
+  assert.deepEqual(page.connectionStages({ ok: false, stage: 'http' }).map((r) => r.state),
+    ['implied', 'implied', 'implied', 'fail']);
+  assert.deepEqual(page.connectionStages({ ok: false, stage: 'dns' }).map((r) => r.state),
+    ['fail', 'skipped', 'skipped', 'skipped']);
+  // 无法归因（timeout / curl / 异常）不猜阶段，四行都「未执行」
+  for (const stage of ['timeout', 'curl', 'error']) {
+    assert.deepEqual(page.connectionStages({ ok: false, stage }).map((r) => r.state),
+      ['skipped', 'skipped', 'skipped', 'skipped'], `${stage} 不得伪造失败阶段`);
+  }
+});
+
+test('F-C：只显示总耗时，不伪造分阶段耗时；面板节点齐备', () => {
+  const rows = page.connectionStages({ ok: false, stage: 'tcp', latencyMs: 321 });
+  assert.ok(rows.every((r) => !('ms' in r) && !('latencyMs' in r)), '阶段行不得带耗时字段');
+  assert.ok(PAGE.includes('总耗时 ${r.latencyMs} ms'), '面板只显示总耗时');
+  assert.ok(!PAGE.includes('stageMs'), '不得出现分阶段耗时字段');
+  assert.ok(HTML.includes('data-conn-panel'), '面板节点必须存在');
+  for (const stage of ['dns', 'tcp', 'tls', 'http']) {
+    assert.ok(HTML.includes(`data-stage="${stage}"`), `缺阶段 ${stage}`);
+  }
+  assert.ok(PAGE.includes('renderConnectionTest'), '测试连接必须把结果画进面板');
+  assert.ok(!PAGE.includes('连接成功：${res.message}'), '旧的 3 秒 toast 必须删掉');
+});
