@@ -188,57 +188,108 @@ function notice(text, isError = false) {
 }
 
 /** 配置读取失败：常驻错误条 + 禁用所有配置控件（不能把 HTML 初始值当真实值）。 */
-const CONFIG_DISABLED_REASON = '配置读取失败，修改已禁用（点上方「重试读取」）';
+export const CONFIG_DISABLED_REASON = '配置读取失败，修改已禁用（点上方「重试读取」）';
 
-function markConfigDisabled(el) {
-  el.setAttribute('aria-disabled', 'true');
-  // 悬停时说清「为什么不可用」；已有 title 的控件不覆盖。
-  if (!el.title) el.title = CONFIG_DISABLED_REASON;
+/**
+ * 单键的「按配置推导」禁用原因（空串 = 可用）。
+ *
+ * 这是后续两条功能的**唯一落点**：F-A（每列图标数跟随布局模式）与
+ * F-B（自定义代码随总开关）都在这里加规则；本重构只建机制，不含任何规则，
+ * 所以行为与重构前完全一致。规则由 `applyControlStates()` 在每次渲染/重试后统一重算，
+ * 不会被「配置读到了就把 disabled 全开」那种恢复路径抹掉。
+ */
+export function derivedControlReason(path, config) {
+  return '';
 }
 
+/**
+ * 单个控件最终该不该禁用：`configError` 优先级最高（配置都没读到，任何值都不可信），
+ * 其次是按当前配置推导出的原因。
+ */
+export function controlStateFor(path, config, configError) {
+  if (configError) return { disabled: true, reason: CONFIG_DISABLED_REASON };
+  const reason = derivedControlReason(path, config);
+  return { disabled: !!reason, reason: reason || '' };
+}
+
+/** 「为当前站点注入」开关的禁用态（无 origin / 由桌面地址·官网入口自带放行时不可用）。 */
+export function siteToggleState(config, siteOrigin, configError) {
+  if (configError) return { disabled: true, reason: CONFIG_DISABLED_REASON };
+  if (!siteOrigin) return { disabled: true, reason: '主窗口还没有可识别的地址' };
+  const forced = configForcedOrigins(config)
+    .some((o) => o.toLowerCase() === String(siteOrigin).toLowerCase());
+  if (forced) return { disabled: true, reason: '由「桌面地址 / 官网入口」自带放行，无需开关' };
+  return { disabled: false, reason: '' };
+}
+
+/** 打上禁用语义：`aria-disabled` + 悬停可读的原因（不覆盖作者自己写的 title）。 */
+function markConfigDisabled(el, reason = CONFIG_DISABLED_REASON) {
+  el.setAttribute('aria-disabled', 'true');
+  const own = el.dataset ? el.dataset.controlReason : '';
+  if (!el.title || el.title === own) el.title = reason;
+  if (el.dataset) el.dataset.controlReason = reason;
+}
+
+/** 解除禁用语义（只清理我们自己写过的 aria 与 title）。 */
 function unmarkConfigDisabled(el) {
   el.removeAttribute('aria-disabled');
-  if (el.title === CONFIG_DISABLED_REASON) el.removeAttribute('title');
+  const own = el.dataset ? el.dataset.controlReason : '';
+  if (own && el.title === own) el.removeAttribute('title');
+  if (el.dataset) delete el.dataset.controlReason;
 }
 
-function setConfigUnavailable(text) {
-  const doc = dom();
+/**
+ * 全页控件状态的**唯一来源**：`disabled = configError || derived(path, config)`。
+ *
+ * 渲染（adoptConfig → renderConfig）、读取失败、读取成功（含「重试读取」）都走这里，
+ * 所以派生禁用不会因为一次重新渲染而被放回可编辑。分段/色板把状态下发给子控件。
+ */
+export function applyControlStates(doc = dom()) {
+  if (!doc) return;
+  const configError = !!state.configError;
+  for (const el of doc.querySelectorAll('[data-patch]')) {
+    const path = el.getAttribute('data-patch');
+    const kind = el.getAttribute('data-kind');
+    const st = controlStateFor(path, state.config, configError);
+    const targets = [el];
+    if (kind === 'segmented' || kind === 'color') {
+      for (const b of el.querySelectorAll('button')) targets.push(b);
+      for (const inp of el.querySelectorAll('input')) targets.push(inp);
+    }
+    for (const target of targets) {
+      target.disabled = st.disabled;
+      if (st.disabled) markConfigDisabled(target, st.reason);
+      else unmarkConfigDisabled(target);
+    }
+  }
+  const site = doc.getElementById ? doc.getElementById('siteToggle') : null;
+  if (site) {
+    const st = siteToggleState(state.config, state.siteOrigin, configError);
+    site.disabled = st.disabled;
+    if (st.disabled) markConfigDisabled(site, st.reason);
+    else unmarkConfigDisabled(site);
+  }
+}
+
+/** 配置读取失败：只负责错误条，控件状态交给 `applyControlStates()`。 */
+export function setConfigUnavailable(text, doc = dom()) {
   state.configError = true;
   if (!doc) return;
   const banner = doc.getElementById('configError');
   const textEl = doc.getElementById('configErrorText');
   if (textEl) textEl.textContent = text || '读取配置失败，修改已禁用';
   if (banner) banner.hidden = false;
-  for (const el of doc.querySelectorAll('[data-patch]')) {
-    const kind = el.getAttribute('data-kind');
-    markConfigDisabled(el);
-    if (kind === 'segmented' || kind === 'color') {
-      for (const b of el.querySelectorAll('button')) { b.disabled = true; markConfigDisabled(b); }
-      for (const inp of el.querySelectorAll('input')) { inp.disabled = true; markConfigDisabled(inp); }
-    } else {
-      el.disabled = true;
-    }
-  }
+  applyControlStates(doc);
 }
 
-/** 配置读取成功：隐藏错误条、恢复控件，并按真实配置重画禁用态。 */
-function setConfigAvailable() {
-  const doc = dom();
+/** 配置读取成功：只负责错误条；控件的禁用态按当前配置重新推导（不是一律恢复）。 */
+export function setConfigAvailable(doc = dom()) {
   state.configError = false;
   if (!doc) return;
   const banner = doc.getElementById('configError');
   if (banner) banner.hidden = true;
-  for (const el of doc.querySelectorAll('[data-patch]')) {
-    const kind = el.getAttribute('data-kind');
-    unmarkConfigDisabled(el);
-    if (kind === 'segmented' || kind === 'color') {
-      for (const b of el.querySelectorAll('button')) { b.disabled = false; unmarkConfigDisabled(b); }
-      for (const inp of el.querySelectorAll('input')) { inp.disabled = false; unmarkConfigDisabled(inp); }
-    } else {
-      el.disabled = false;
-    }
-  }
-  renderSiteToggle();
+  applyControlStates(doc);
+  renderSiteToggle({ doc });
 }
 
 /**
@@ -298,6 +349,7 @@ export function renderConfig(view) {
       : '未设置';
   }
   renderSiteToggle();
+  applyControlStates();
   renderOriginsList();
   renderNasProfiles();
   // meta 文本（版本 / 路径 / 上游版本）
@@ -598,6 +650,7 @@ export async function fetchSiteOrigin() {
 async function refreshSiteState() {
   state.siteOrigin = await fetchSiteOrigin();
   renderSiteToggle();
+  applyControlStates();
   renderOriginsList();
 }
 
@@ -1166,7 +1219,7 @@ function renderSiteToggle(deps = {}) {
     else desc.textContent = `当前站点：${origin}`;
   }
   if (toggle) {
-    toggle.disabled = !origin || forced;
+    // disabled 由 `applyControlStates()` 统一算（唯一来源），这里只管开关视觉态。
     const on = forced || originsInclude(origins, origin);
     toggle.setAttribute('aria-checked', on ? 'true' : 'false');
   }
