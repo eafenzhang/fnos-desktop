@@ -5562,6 +5562,198 @@ mod tests {
         );
     }
 
+    // ---- BE-2：47 键「生效通道」表在宿主侧的锁（L4–L7）----
+    // 契约：docs/product/配置生效通道-2026-12-09.md §4。本轮不接入 `payload_changed`，
+    // 只把「表 == 现状」钉死，避免下一轮接入时悄悄改语义。
+
+    /// 表里标 ReloadMain 的键——`payload_changed` 实际比较的载荷键。
+    /// 5 个比较式对应 6 个键（`homeUrl` / `nasUrl` 共用 `resolve_main_url`）。
+    const RELOAD_MAIN_KEYS: [&str; 6] = [
+        "shell.injectEnabled",
+        "mods.launchpadIconScaleEnabled",
+        "local.loginWallpaperFileName",
+        "shell.homeUrl",
+        "shell.nasUrl",
+        "mods.enabledOrigins",
+    ];
+
+    /// `apply_to_page` 推进页面 shell 段的两个键。
+    const PAGE_IMMEDIATE_SHELL_KEYS: [&str; 2] = ["shell.dockAutoHide", "shell.keepAliveMinutes"];
+
+    /// 宿主自己的即时 shell 键（不经过页面推送）。
+    const HOST_IMMEDIATE_SHELL_KEYS: [&str; 4] = [
+        "shell.closeToTray",
+        "shell.updateMirrorPrefix",
+        "shell.updateProxy",
+        "shell.alwaysOnTop",
+    ];
+
+    /// 按通道取表里的键（排序后便于整体比较）。
+    fn keys_of(channel: crate::config::ApplyChannel) -> Vec<&'static str> {
+        let mut keys: Vec<&'static str> = crate::config::CONFIG_KEY_CHANNELS
+            .iter()
+            .filter(|kc| kc.channel == channel)
+            .map(|kc| kc.key)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// camelCase → snake_case（只用于 L7 的源码定位；本表这几个键没有连续大写）。
+    fn camel_to_snake(camel: &str) -> String {
+        let mut out = String::new();
+        for (i, ch) in camel.char_indices() {
+            if ch.is_ascii_uppercase() {
+                if i > 0 {
+                    out.push('_');
+                }
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// L4：`ReloadMain` 集合 == `payload_changed` 的比较式集合。
+    /// 常量断言防表改错，行为断言防 `payload_changed` 改漏（少一个比较式就会当场红）。
+    #[test]
+    fn reload_main_channel_matches_payload_changed() {
+        let mut expect = RELOAD_MAIN_KEYS.to_vec();
+        expect.sort_unstable();
+        assert_eq!(
+            keys_of(crate::config::ApplyChannel::ReloadMain),
+            expect,
+            "标了「主窗口重建」的键必须与 payload_changed 的比较式一一对应"
+        );
+
+        let base = Config::default();
+        for key in RELOAD_MAIN_KEYS {
+            let mut c = base.clone();
+            match key {
+                "shell.injectEnabled" => c.shell.inject_enabled = !base.shell.inject_enabled,
+                "mods.launchpadIconScaleEnabled" => {
+                    c.mods.launchpad_icon_scale_enabled = !base.mods.launchpad_icon_scale_enabled;
+                }
+                "local.loginWallpaperFileName" => {
+                    c.local.login_wallpaper_file_name = Some("wall-be2.png".into());
+                }
+                "shell.homeUrl" => c.shell.home_url = "https://nas.example.com/".into(),
+                "shell.nasUrl" => c.shell.nas_url = "https://ea121314.fnos.net/".into(),
+                "mods.enabledOrigins" => {
+                    c.mods.enabled_origins.push("https://app.example.com".into());
+                }
+                other => panic!("标了重建但 payload_changed 没有对应比较式：{other}"),
+            }
+            assert!(payload_changed(&base, &c), "{key} 改了必须重建主窗口");
+        }
+
+        // 反例：即时通道的键彼此都改，也不得触发重建（否则就是白闪一次主窗口）。
+        let mut c = base.clone();
+        c.shell.dock_auto_hide = !base.shell.dock_auto_hide;
+        c.shell.keep_alive_minutes = 1440;
+        c.mods.brand_color = "#000000".into();
+        assert!(!payload_changed(&base, &c), "即时键不得触发主窗口重建");
+    }
+
+    /// L5：`RestartApp` 集合 == {证书、页面代理、全局快捷键}，且三者都出现在设置页的
+    /// 重启提示里。前端本轮正在把硬编码三元 if 换成 `KEY_CHANNELS` 表，所以这条只钉
+    /// 「键字符串在文件里 + 重启文案存在」，不钉具体写法（两种实现都能过）。
+    #[test]
+    fn restart_channel_matches_the_frontend_hint() {
+        const RESTART_KEYS: [&str; 3] = [
+            "shell.ignoreCertificateErrors",
+            "shell.webviewProxy",
+            "shell.globalHotkeyEnabled",
+        ];
+        let mut expect = RESTART_KEYS.to_vec();
+        expect.sort_unstable();
+        assert_eq!(
+            keys_of(crate::config::ApplyChannel::RestartApp),
+            expect,
+            "「需重启」只能有这三项（进程级 WebView2 参数 + 启动级注册）"
+        );
+
+        let js = include_str!("../../ui/settings/settings-page.js");
+        assert!(js.contains("重启程序后生效"), "设置页必须保留重启提示文案");
+        for key in RESTART_KEYS {
+            assert!(
+                js.contains(&format!("'{key}'")),
+                "设置页的重启提示白名单缺 {key}"
+            );
+        }
+    }
+
+    /// L6：`Immediate` 里的 `shell.*` == `apply_to_page` 推送的两个页面键 ∪ 宿主自己的
+    /// 即时键。这样「即时」不是一个大筐：新增即时 shell 键必须显式说明走哪条路。
+    #[test]
+    fn immediate_shell_keys_are_pushed_or_host_side() {
+        let immediate_shell: Vec<&'static str> =
+            keys_of(crate::config::ApplyChannel::Immediate)
+                .into_iter()
+                .filter(|k| k.starts_with("shell."))
+                .collect();
+        let mut expect: Vec<&str> = PAGE_IMMEDIATE_SHELL_KEYS
+            .iter()
+            .chain(HOST_IMMEDIATE_SHELL_KEYS.iter())
+            .copied()
+            .collect();
+        expect.sort_unstable();
+        assert_eq!(
+            immediate_shell, expect,
+            "即时 shell 键要么走 apply_to_page 推送，要么显式列进 HOST_IMMEDIATE_SHELL_KEYS"
+        );
+
+        // `apply_to_page` 确实把这两个键作为 shell 段推给页面（源码锁：键名 + 取值）。
+        let src = include_str!("commands.rs");
+        let start = src.find("fn apply_to_page").expect("apply_to_page 必须存在");
+        let end = src[start..]
+            .find("/// 取初始化脚本（带缓存；P0-2）。")
+            .map(|i| start + i)
+            .expect("apply_to_page 之后应是取初始化脚本的文档注释");
+        let body = &src[start..end];
+        assert!(
+            body.contains("\"dockAutoHide\": cfg.shell.dock_auto_hide"),
+            "apply_to_page 必须推 dockAutoHide"
+        );
+        assert!(
+            body.contains("\"keepAliveMinutes\": cfg.shell.keep_alive_minutes"),
+            "apply_to_page 必须推 keepAliveMinutes"
+        );
+        // 宿主私有键不得借免刷新通道下发（载荷窄化原则）
+        assert!(!body.contains("\"homeUrl\":") && !body.contains("\"nasUrl\":"));
+    }
+
+    /// L7：`NextLaunch` 的 4 个键都在启动路径上被真的读过（`main.rs` 的 setup，或
+    /// `commands.rs` 的会话恢复）。防「标了下次启动、其实谁都不读」。
+    #[test]
+    fn next_launch_keys_are_read_on_the_startup_path() {
+        const NEXT_LAUNCH_KEYS: [&str; 4] = [
+            "shell.restoreTabs",
+            "shell.startMinimized",
+            "shell.autoCheckUpdates",
+            "shell.autoStart",
+        ];
+        let mut expect = NEXT_LAUNCH_KEYS.to_vec();
+        expect.sort_unstable();
+        assert_eq!(
+            keys_of(crate::config::ApplyChannel::NextLaunch),
+            expect,
+            "「下次启动」只能有这四项"
+        );
+
+        let main_rs = include_str!("main.rs");
+        let commands_rs = include_str!("commands.rs");
+        for key in NEXT_LAUNCH_KEYS {
+            let field = key.trim_start_matches("shell.");
+            let needle = format!("shell.{}", camel_to_snake(field));
+            assert!(
+                main_rs.contains(&needle) || commands_rs.contains(&needle),
+                "{key} 标了「下次启动」，但启动路径没有读 {needle}"
+            );
+        }
+    }
+
     /// P1-7：新标签页的初始标题取主机名第一段，绝不回落到内部 label（`tab-3`）。
     #[test]
     fn tab_initial_title_prefers_the_host_label() {
