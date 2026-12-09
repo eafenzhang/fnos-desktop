@@ -315,6 +315,84 @@ test('壁纸大小预检使用宿主下发的 meta，不在设置页复制数值
   assert.ok(CONTRACT.includes('壁纸大小上限只有一个来源'), '契约锁必须仍在');
 });
 
+// ---------- 视觉规范（2026-12-09）：刻度 / 对比度 / 空态 / 焦点 ----------
+
+/** WCAG 相对亮度与对比度（只用于校验 token，不校验具体色值）。 */
+function luminance(hex) {
+  const rgb = hex.replace('#', '').match(/../g).map((x) => parseInt(x, 16) / 255)
+    .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+function contrast(a, b) {
+  const l1 = luminance(a);
+  const l2 = luminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+test('视觉：颜色只在 :root 变量里，正文对比度不低于 AA 4.5:1', () => {
+  const CSS = read('../ui/settings/settings.css');
+  const root = CSS.match(/:root\s*\{([\s\S]*?)\n\}/);
+  assert.ok(root, ':root 颜色/刻度 token 块必须存在');
+  const outside = CSS.replace(root[0], '');
+  assert.ok(!/#[0-9a-f]{3,8}\b/i.test(outside), '色值不得写死在 :root 之外');
+  assert.ok(!/rgba?\(/.test(outside), 'rgba() 不得写死在 :root 之外');
+
+  const vars = {};
+  for (const m of root[1].matchAll(/--([a-z0-9-]+):\s*(#[0-9a-f]{6})\b/gi)) vars[m[1]] = m[2];
+  for (const [name, value] of Object.entries(vars)) {
+    assert.match(value, /^#[0-9a-f]{6}$/i, `token --${name} 必须是 6 位色值`);
+  }
+  // 正文类 token 在所有实际底色上都要过 AA（普通文字 4.5:1）
+  for (const fg of ['text', 'muted', 'faint', 'accent-text']) {
+    for (const bg of ['bg', 'card', 'field']) {
+      const ratio = contrast(vars[fg], vars[bg]);
+      assert.ok(ratio >= 4.5, `${fg} on ${bg} 只有 ${ratio.toFixed(2)}:1，低于 AA 4.5:1`);
+    }
+  }
+});
+
+test('视觉：间距/圆角/字号走刻度变量', () => {
+  const CSS = read('../ui/settings/settings.css');
+  for (const [token, px] of [['--s1', 4], ['--s2', 8], ['--s3', 12], ['--s4', 16]]) {
+    assert.ok(CSS.includes(`${token}: ${px}px`), `${token} 必须是 ${px}px`);
+  }
+  assert.ok(CSS.includes('--r1: 6px') && CSS.includes('--r2: 8px'), '圆角必须有刻度');
+  assert.ok(CSS.includes('padding: var(--s3) var(--s4)'), '控件行内边距必须走刻度');
+  assert.ok(CSS.includes('font-size: var(--fs-md)'), '正文字号必须走刻度');
+});
+
+test('视觉：分区头三段式 + 搜索空态节点', () => {
+  const CSS = read('../ui/settings/settings.css');
+  const heads = (HTML.match(/class="panel-desc"/g) || []).length;
+  assert.equal(heads, page.SECTIONS.length, '每个分页都要有「分区标题 + 一句说明」');
+  assert.ok(CSS.includes('.panel-heading'), '分区头必须有标题+说明的结构');
+  assert.ok(HTML.includes('id="searchEmpty"'), '搜索无结果时必须有空态节点');
+  assert.ok(CSS.includes('.search-empty'), '空态必须有样式');
+  assert.ok(CSS.includes('.items-empty') && CSS.includes('.empty-state'), '列表空态必须有统一样式');
+  // 搜索框仍在侧栏最上（键盘 Tab 的第一个可聚焦项），且没有被 tabindex 打乱顺序
+  assert.ok(HTML.indexOf('id="settingsSearch"') < HTML.indexOf('class="nav-item'), '搜索框必须是侧栏第一个可聚焦项');
+  assert.ok(!/tabindex="-[0-9]+"/.test(HTML), '不得用负 tabindex 把控件移出键盘顺序');
+});
+
+test('视觉：搜索命中高亮 + 空态文案（不拼 HTML）', () => {
+  assert.equal(page.searchEmptyMessage('证书'), '没有匹配「证书」的设置项');
+  assert.equal(page.searchEmptyMessage(null), '没有匹配「」的设置项');
+  assert.ok(PAGE.includes("mark.className = 'hit'"), '命中片段必须用 <mark>');
+  assert.ok(PAGE.includes('createTextNode'), '高亮只能拼文本节点（不碰 innerHTML）');
+  assert.ok(PAGE.includes('dataset.raw'), '清空搜索必须还原原文，不能留半透明残片');
+  const CSS = read('../ui/settings/settings.css');
+  assert.ok(CSS.includes('mark.hit'), '命中高亮必须有样式');
+});
+
+test('视觉：禁用态说明 + 键盘焦点环 + 滚动条', () => {
+  assert.ok(PAGE.includes("el.setAttribute('aria-disabled', 'true')"), '禁用必须机器可读');
+  assert.ok(PAGE.includes('CONFIG_DISABLED_REASON'), '禁用必须给出原因');
+  assert.ok(PAGE.includes('unmarkConfigDisabled'), '重试成功必须恢复控件与 aria 状态');
+  const CSS = read('../ui/settings/settings.css');
+  assert.ok(CSS.includes(':focus-visible'), '键盘焦点必须有可见环');
+  assert.ok(CSS.includes('::-webkit-scrollbar'), '滚动条必须跟随主题变量');
+});
+
 // ---------- 首次引导：自签证书分支（局域网直连用户「填完地址进不去就弃用」的失败点） ----------
 
 /** 只实现提示路径用到的最小 DOM：getElementById + classList + hidden/textContent。 */

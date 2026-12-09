@@ -186,6 +186,19 @@ function notice(text, isError = false) {
 }
 
 /** 配置读取失败：常驻错误条 + 禁用所有配置控件（不能把 HTML 初始值当真实值）。 */
+const CONFIG_DISABLED_REASON = '配置读取失败，修改已禁用（点上方「重试读取」）';
+
+function markConfigDisabled(el) {
+  el.setAttribute('aria-disabled', 'true');
+  // 悬停时说清「为什么不可用」；已有 title 的控件不覆盖。
+  if (!el.title) el.title = CONFIG_DISABLED_REASON;
+}
+
+function unmarkConfigDisabled(el) {
+  el.removeAttribute('aria-disabled');
+  if (el.title === CONFIG_DISABLED_REASON) el.removeAttribute('title');
+}
+
 function setConfigUnavailable(text) {
   const doc = dom();
   state.configError = true;
@@ -196,9 +209,10 @@ function setConfigUnavailable(text) {
   if (banner) banner.hidden = false;
   for (const el of doc.querySelectorAll('[data-patch]')) {
     const kind = el.getAttribute('data-kind');
+    markConfigDisabled(el);
     if (kind === 'segmented' || kind === 'color') {
-      for (const b of el.querySelectorAll('button')) b.disabled = true;
-      for (const inp of el.querySelectorAll('input')) inp.disabled = true;
+      for (const b of el.querySelectorAll('button')) { b.disabled = true; markConfigDisabled(b); }
+      for (const inp of el.querySelectorAll('input')) { inp.disabled = true; markConfigDisabled(inp); }
     } else {
       el.disabled = true;
     }
@@ -214,9 +228,10 @@ function setConfigAvailable() {
   if (banner) banner.hidden = true;
   for (const el of doc.querySelectorAll('[data-patch]')) {
     const kind = el.getAttribute('data-kind');
+    unmarkConfigDisabled(el);
     if (kind === 'segmented' || kind === 'color') {
-      for (const b of el.querySelectorAll('button')) b.disabled = false;
-      for (const inp of el.querySelectorAll('input')) inp.disabled = false;
+      for (const b of el.querySelectorAll('button')) { b.disabled = false; unmarkConfigDisabled(b); }
+      for (const inp of el.querySelectorAll('input')) { inp.disabled = false; unmarkConfigDisabled(inp); }
     } else {
       el.disabled = false;
     }
@@ -423,9 +438,43 @@ export function selectSection(id) {
   }
 }
 
+/** 搜索空态文案（纯函数，渲染与单测共用）。 */
+export function searchEmptyMessage(query) {
+  return `没有匹配「${String(query == null ? '' : query).trim()}」的设置项`;
+}
+
+/** 把命中片段包成 <mark>（纯 textNode，不拼 HTML，也不碰控件状态）。 */
+function paintMatch(el, raw, q, doc) {
+  el.textContent = '';
+  if (!q) { el.textContent = raw; return; }
+  const hay = raw.toLowerCase();
+  const needle = q.toLowerCase();
+  let from = 0;
+  let at = hay.indexOf(needle, from);
+  while (at >= 0) {
+    if (at > from) el.appendChild(doc.createTextNode(raw.slice(from, at)));
+    const mark = doc.createElement('mark');
+    mark.className = 'hit';
+    mark.textContent = raw.slice(at, at + needle.length);
+    el.appendChild(mark);
+    from = at + needle.length;
+    at = hay.indexOf(needle, from);
+  }
+  if (from < raw.length) el.appendChild(doc.createTextNode(raw.slice(from)));
+}
+
+/** 只高亮行内标题/说明；原文存进 dataset.raw，清空搜索时原样还原。 */
+function highlightRow(row, q, doc) {
+  for (const el of row.querySelectorAll('.row-title, .row-desc')) {
+    if (!el.dataset) continue;
+    if (el.dataset.raw == null) el.dataset.raw = el.textContent;
+    paintMatch(el, el.dataset.raw, q, doc);
+  }
+}
+
 /**
- * 设置搜索：命中行保留，空 card / panel 隐藏；清空后恢复当前分页。
- * 只读 textContent，不碰控件状态。
+ * 设置搜索：命中行保留并高亮命中片段；空 card / panel 隐藏；全都没命中时给一句空态。
+ * 清空后恢复当前分页，并把高亮还原成原文。
  */
 export function applySearch(query) {
   const doc = dom();
@@ -433,17 +482,23 @@ export function applySearch(query) {
   const content = doc.querySelector('.content');
   const q = String(query == null ? '' : query).trim();
   if (!content) return;
+  const empty = doc.getElementById('searchEmpty');
   if (!q) {
     content.classList.remove('searching');
     for (const panel of doc.querySelectorAll('.panel')) {
       panel.hidden = false;
       panel.classList.toggle('active', panel.getAttribute('data-panel') === state.section);
     }
-    for (const row of doc.querySelectorAll('.row')) row.hidden = false;
+    for (const row of doc.querySelectorAll('.row')) {
+      row.hidden = false;
+      highlightRow(row, '', doc);
+    }
     for (const card of doc.querySelectorAll('.card')) card.hidden = false;
+    if (empty) empty.hidden = true;
     return;
   }
   content.classList.add('searching');
+  let hits = 0;
   for (const panel of doc.querySelectorAll('.panel')) {
     let panelHits = 0;
     for (const card of panel.querySelectorAll('.card')) {
@@ -451,12 +506,18 @@ export function applySearch(query) {
       for (const row of card.querySelectorAll('.row')) {
         const hit = matchesSetting(row.textContent, q);
         row.hidden = !hit;
+        highlightRow(row, hit ? q : '', doc);
         if (hit) cardHits += 1;
       }
       card.hidden = cardHits === 0;
       panelHits += cardHits;
     }
     panel.hidden = panelHits === 0;
+    hits += panelHits;
+  }
+  if (empty) {
+    empty.hidden = hits > 0;
+    empty.textContent = hits > 0 ? '' : searchEmptyMessage(q);
   }
 }
 
