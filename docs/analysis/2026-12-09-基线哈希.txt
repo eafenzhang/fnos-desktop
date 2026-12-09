@@ -1,0 +1,60 @@
+# fnos-desktop 基线哈希清单（替代 git revision）
+#
+# 生成时间：2026-12-09T17:51:17+08:00（Asia/Shanghai）
+# 基线树：main @ fbc4c75（本清单随 docs/eval-baseline-2026-12-09 分支提交，逐行对应本提交的树，不是工作区别处）
+# 说明：清单首次生成于 fix/source-slice-tests 工作区；该分支已把 commands.rs 的源码切片改为按行/字符边界（+2 条单测）。本版按 main 树重算，因此 commands.rs 的哈希与字节数变了——这是预期差异，比对时应能看出它属于那次修复。
+# 内容版本：0.5.2（package.json / tauri.conf.json / Cargo.toml 三处一致，由 tests/contract.test.mjs 钉住）
+# 用途：改动前后对比，替代 git revision（仓库现已是 git 检出，本清单作为字节级旁证保留）。
+# 覆盖范围：src-tauri/src/*.rs（12）｜src-tauri/inject/*.js（7）｜ui/settings/* 顶层文件（9）｜tests/*.mjs（14）｜src-tauri/capabilities/*.json（3）｜.github/workflows/release.yml｜README.md
+# 注意：ui/settings/icons/ 是二进制图标目录，不在本清单内；src-tauri/assets/fnos-mods/ 为上游 vendored 资产，另由 NOTICE 的 SHA-256 表守护，不重复登记。
+# 格式：<相对路径>  <sha256 小写>  <字节数>    （空白分隔，按路径字典序）
+# 复算：Get-FileHash -Algorithm SHA256 <文件>；核对：与本清单逐行比对（任一字节变化即 hash 变化）
+#
+# path  sha256  bytes
+.github/workflows/release.yml  5c5eb1375c4d13f597c45a2593f9a0f048d0d54f1c406e31b98a4b08dfeff24b  8911
+README.md  5e4fbdcc7d95617eef3653d86436c1fea3dcbc1688579dd7e8233dd4a80c65dc  22021
+src-tauri/capabilities/default.json  0df71c1f19f8676e053fca5505b32a53d500a1026554c544d6cd5178a40f1fda  1463
+src-tauri/capabilities/remote-deny.json  6914a0c2895e1e6f90c1d3564f3d4fdbc8c6359a6f739fef76dc15026474a7ab  3131
+src-tauri/capabilities/titlebar.json  9387d8e102a8889244939f1e12eb645cdfdfc3810869d089cc066539185b2dc4  1198
+src-tauri/inject/bootstrap.js  aaed76cb37ffe3391a3f084fbbeb532d2947a8fab30a9d2466cc1dfe10ec08ab  21934
+src-tauri/inject/dock.js  397236db45113c5cdc6a85262bd550c74e816ff8cf06d418eef470d7156dd98b  38839
+src-tauri/inject/keepalive.js  3a849b0593a6b52c60943c06071c4ded678311f9357fe6e04008d1acfa2c7d94  7508
+src-tauri/inject/keys.js  568190b2d2ade70aad611997e81e9e9b6a3d31c64f6c253121901f952eab1934  9345
+src-tauri/inject/perf.js  0df0f65fd8a7a7e341b25c5854ea747bd3326ad8a30d45098767768404da5e6c  6798
+src-tauri/inject/shim.js  717928430cad39c9ac49ee8771ad4394247b035d67ad4dc8fcaecd10edb98f60  33827
+src-tauri/inject/windowpos.js  aa26b220f755ab0fe24330f684efc743e5c1441b0826cdc153280a8b835d4be2  21514
+src-tauri/src/autostart.rs  173598aad907f4d5e75da720dc9c73c610a069703d0c281587a34f3f74a80a21  8707
+src-tauri/src/base64.rs  7a97b79dc42ba3afdec8a9a09723d49cf70df89211589c1e6d1e6889cfb338a1  8024
+src-tauri/src/commands.rs  854cfd689391bcbfd8a0a40bfd5c36176b1e1d7d66a63fbb465f2dda73185abe  341818
+src-tauri/src/config.rs  539df578ca54ba095e86c2760f3ed6b39279d22ac644564bf5a03cfc35d13725  123358
+src-tauri/src/hotkey.rs  8191d48250afea6012cbb90741728325f382fe69c99bdbf17941f60ecb31edbf  2485
+src-tauri/src/injector.rs  59292d0ffc8cfb2fc1ab35faaac081ada35724d2a9e0463855adf206c10f9c76  83666
+src-tauri/src/logfile.rs  7c987123102d189f1ef035e30fb8c77ba11fb18b907555e2fb9fc9220ac1c8d8  11532
+src-tauri/src/main.rs  5277e2236b5011c6f3a0f0f089506302a25f3776c4959950b0ee302b3d0f0175  16598
+src-tauri/src/paths.rs  6a3715f9aad690935dfb066b6fe3dd4ef19c59160617b5632229d91255179695  7385
+src-tauri/src/report.rs  c5819f544f39d7bc6d11a65ea4a04d8d07c858e4ceeb5554b35d22cfe7aa1301  61135
+src-tauri/src/tray.rs  fd4a5e205ee9c0f5845f8ef57dc6229959c24b28ed7f5f8cf0266ee313060913  9255
+src-tauri/src/updater.rs  af96e312bf8fbf9ef1d1968379f2d43760fb8941c98772654d406cd20668c450  76686
+tests/bootstrap.test.mjs  be1c1f9aeab9475dcf00114752cbd2aa873fb6b27f5a4388184889bc61f0dff7  21554
+tests/bridge.test.mjs  5db1e1d71fe2d8cdc180ee2ef004036636a3ddcf8c83e4c8a38d8f02a22396ff  7875
+tests/contract.test.mjs  7d65d87d6c56f0bb9ba0fb54eb366858efcda7a39c4bfd134a13bb647822e24b  8450
+tests/dock.test.mjs  e97c8e2371836ea7e1c7758552025ae6be101d50b140f49232897ed560f7f2b3  33319
+tests/errorpage.test.mjs  fe86b91e53afd35a0837f0857de5c6db431224210b4b48fde5b61801b9cdf748  4114
+tests/errorpage-behavior.test.mjs  1bf0781fe3f5b631c777ca561fa155e27977a00d01cde07ce039579ff75afb21  10507
+tests/keepalive.test.mjs  6b43aea1e972762c4c212b136f6c17d683fb5c9c64cbff4a81124e294ee193dc  8985
+tests/keys.test.mjs  032ab18793e5ae9d503678c5308bf04c670ce0393c9e5a9f1234383eda74808c  9367
+tests/page-items.test.mjs  cc7c82bbf72dad7ac3131679a963b0915d7c028026d337ca3dce8756a62721ac  6402
+tests/perf.test.mjs  ae5a390c7dee2bc0b15703e53a0b294d11de4ed716db261b4029201a6004f8b1  8263
+tests/settings-page.test.mjs  78b434e01e3366252c4d15c884088186f1e9b35e420580ac4a5c616fa2663a60  18353
+tests/shim.test.mjs  410240762fbc4e8a0f791208ce10bfda5db6bcf495e39caffc7cc49a63d3679a  37404
+tests/titlebar.test.mjs  2c1933b015f7893afefe010e34e80a2ab2398980e98442f4dc86ee668bbd0133  22817
+tests/windowpos.test.mjs  c2fd74be82e00b12243ede56adf7d7a3bc6186dcc90fd0da6722eefab7eda319  17790
+ui/settings/bridge.js  e39584b69735f8e3372484d42b58279cbe2aa5af1c640f8469954fce5d9a900d  8545
+ui/settings/error.html  bb0c96fcf5d75d01d8de893b807ee4e3b697225d58e6f6783aeed3c986c582cc  5864
+ui/settings/page-items.js  7cc00207922d7eb4ac934f4a51ece7907e628c96eb4321091684b1f197765f0c  7415
+ui/settings/settings.css  66449557df2390b7e24aba457f5fc600fbb99d1b6212e86c6396f4205c2663df  12486
+ui/settings/settings.html  3668b4b1f4ff3707937efd6bfcefa1a0feb28896fcfaf72739313e709ba4ea65  31760
+ui/settings/settings-page.js  1ea7a38b1d9c3e51404fe90dc1720e82ff4a71babd73c572d061cf5a4abfdb05  54225
+ui/settings/titlebar.css  55a2d583eece20b7a4a5c369bc162c3584dff6af28cccb1cbb41c59704ef5c68  8084
+ui/settings/titlebar.html  bbd7adc012d65a9e77fcd42235f6f7a248434ea1031720a02dfd5c09e2e6e84a  1731
+ui/settings/titlebar.js  e0dd6155b5e1d999d2edb24b79a009caa1add83ec6f3efd885d084681b19963e  25289
