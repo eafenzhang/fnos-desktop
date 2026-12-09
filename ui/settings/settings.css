@@ -411,3 +411,15 @@ mark.hit {
   .input.text { width: 230px; }
   .panel-head { gap: var(--s2); }
 }
+
+/* ---------------- 生效通道徽标 ----------------
+ * 设置项保存后写在该行说明下面的行内状态（「下次启动生效」等），只有 restart 档带
+ * 「立即重启」。类名与 #11 的行内空态（.items-empty / .search-empty / .empty-state）
+ * 不同名，互不影响；颜色/间距沿用 :root 令牌。 */
+.row-hint.channel { color: var(--accent-text); }
+.row-hint.channel .link-btn {
+  margin-left: var(--s1); padding: 0; border: 0; background: none;
+  color: var(--accent-text); font: inherit; text-decoration: underline; cursor: pointer;
+}
+.row-hint.channel .link-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.row-hint.channel .link-btn:disabled { color: var(--faint); cursor: not-allowed; text-decoration: none; }
