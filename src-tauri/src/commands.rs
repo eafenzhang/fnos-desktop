@@ -4019,6 +4019,49 @@ pub fn get_page_report<R: Runtime>(app: AppHandle<R>) -> Value {
     serde_json::json!({ "report": report, "appItems": app_items })
 }
 
+// ---- 启动耗时埋点（产品可见，2026-12-09）----
+//
+// 口径：**进程启动 → 主窗口首篇文档触发 `PageLoadEvent::Finished`**。只记一次：
+// 重建主窗口、页内跳转、自动重试都不会覆盖第一次读数。
+//
+// 日志格式固定（字段顺序是文档承诺，见 `docs/analysis/2026-12-09-启动耗时埋点.md`）：
+//   `[fnos] 启动耗时 <整数> ms（<去向>）`
+// 去向三种：`到主窗口页面加载完成` / `到主窗口错误页` / `未完成：<原因>`（如超时）。
+// 行首的 UTC 毫秒时间戳由 `logfile` 统一加，这里不重复带时间。
+
+/// 进程启动时刻：`main()` 第一行记录，作为埋点起点。
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// 启动耗时只记一次（进程内首篇主窗口文档）。
+static STARTUP_TIMING_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `main()` 的第一件事：把进程启动时刻记下来（埋点起点）。
+///
+/// 重复调用只有第一次生效——正常启动只会调一次，这里只是不让"多调一次"改变口径。
+pub fn mark_process_start(at: std::time::Instant) {
+    let _ = PROCESS_START.set(at);
+}
+
+/// 启动耗时那行的**纯**格式化。单测锁字段顺序：改这一行等于改文档承诺。
+fn startup_timing_message(ms: u128, outcome: &str) -> String {
+    format!("[fnos] 启动耗时 {ms} ms（{outcome}）")
+}
+
+/// 没有起点时的固定文案：写「未完成」，绝不编一个毫秒数出来。
+const STARTUP_TIMING_NO_START: &str = "[fnos] 启动耗时 未完成（进程启动时刻未记录）";
+
+/// 记一次启动耗时：进程内只认第一次；没有起点时写「未完成」，不编数字。
+fn record_startup_timing(outcome: &str) {
+    if STARTUP_TIMING_DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    match PROCESS_START.get() {
+        Some(start) => flog!("{}", startup_timing_message(start.elapsed().as_millis(), outcome)),
+        None => flog!("{STARTUP_TIMING_NO_START}"),
+    }
+}
+
 /// 主窗口页面加载事件。
 ///
 /// 只看 `Finished`：`Started` 每次导航都会来，没有判定价值。**注意 wry 的
@@ -4042,6 +4085,13 @@ pub fn on_page_event<R: Runtime>(
         return;
     }
     flog!("[fnos] 主窗口页面已加载: {url}");
+    // 启动耗时（产品可见）：只记进程内**首篇**主窗口文档，重建/换页不重复记。
+    // 首篇就是 WebView2 错误页时如实标「错误页」，不把失败算成加载完成。
+    if load_failure_reason(url).is_some() {
+        record_startup_timing("到主窗口错误页");
+    } else {
+        record_startup_timing("到主窗口页面加载完成");
+    }
     // 全屏是宿主侧状态，但 Dock 的隐藏类是页面 DOM 上的：页内导航 / 重载换了一篇文档后
     // 要重新落一次（否则全屏中刷新页面，任务栏会自己冒回来）。
     if let Some(window) = app.get_window(MAIN_WINDOW) {
@@ -4182,6 +4232,8 @@ fn arm_load_watchdog<R: Runtime>(app: &AppHandle<R>, generation: u64) {
             }
             let reason = format!("页面在 {LOAD_TIMEOUT_SECS} 秒内没有完成加载（超时）");
             flog!("[fnos] {reason}");
+            // 启动耗时埋点的「未完成」分支：首篇文档 20 秒都没加载完，如实记「未完成」，不编数字。
+            record_startup_timing("未完成：20 秒内没有收到页面加载完成");
             mark_failed(&handle, generation, &url, &reason);
         });
     if let Err(e) = spawned {
@@ -7696,5 +7748,22 @@ mod tests {
                 && key_branch.contains("if is_active"),
             "FNOSKEY 必须只接受激活标签发来的命令"
         );
+    }
+
+    /// 启动耗时埋点：这一行是**文档承诺的字段格式**
+    /// （`docs/analysis/2026-12-09-启动耗时埋点.md`），改格式必须同步改文档。
+    #[test]
+    fn startup_timing_log_format_is_stable() {
+        assert_eq!(
+            startup_timing_message(1243, "到主窗口页面加载完成"),
+            "[fnos] 启动耗时 1243 ms（到主窗口页面加载完成）"
+        );
+        assert_eq!(
+            startup_timing_message(20_000, "未完成：20 秒内没有收到页面加载完成"),
+            "[fnos] 启动耗时 20000 ms（未完成：20 秒内没有收到页面加载完成）"
+        );
+        // 没有起点时走的是另一条固定文案：必须写「未完成」，不能出现编造的毫秒数
+        assert!(STARTUP_TIMING_NO_START.contains("未完成"));
+        assert!(!STARTUP_TIMING_NO_START.contains(" ms"));
     }
 }
