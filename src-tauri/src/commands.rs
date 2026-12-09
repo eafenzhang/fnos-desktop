@@ -5656,9 +5656,36 @@ mod tests {
         assert!(!payload_changed(&base, &c), "即时键不得触发主窗口重建");
     }
 
-    /// L5：`RestartApp` 集合 == {证书、页面代理、全局快捷键}，且三者都出现在设置页的
-    /// 重启提示里。前端本轮正在把硬编码三元 if 换成 `KEY_CHANNELS` 表，所以这条只钉
-    /// 「键字符串在文件里 + 重启文案存在」，不钉具体写法（两种实现都能过）。
+    /// 解析 `settings-page.js` 的 `KEY_CHANNELS` 镜像表，返回 `(键, 通道值)`。
+    ///
+    /// 形状假设：`KEY_CHANNELS = { 'a.b': 'now', … };`——单引号、无嵌套对象。行注释先剥掉
+    /// （注释里出现引号不会干扰解析）。解析不出来返回 `None`，由调用方判定"不是新形状"。
+    fn frontend_channels(js: &str) -> Option<Vec<(String, String)>> {
+        let start = js.find("KEY_CHANNELS = {")?;
+        let end = js[start..].find("};")? + start;
+        let mut pairs = Vec::new();
+        for line in js[start..end].lines() {
+            let code = line.split("//").next().unwrap_or_default();
+            let parts: Vec<&str> = code.split('\'').collect();
+            // `'key': 'value'` → ["", key, ": ", value, ""]
+            if parts.len() >= 5 && !parts[1].trim().is_empty() && !parts[3].trim().is_empty() {
+                pairs.push((parts[1].trim().to_string(), parts[3].trim().to_string()));
+            }
+        }
+        if pairs.is_empty() {
+            None
+        } else {
+            Some(pairs)
+        }
+    }
+
+    /// L5：`RestartApp` 集合必须与**前端重启提示集合**完全一致（多一个少一个都红）。
+    ///
+    /// ⚠️ **这是过渡形态**：前端正从「`commit()` 里硬编码三元 if」迁到 `KEY_CHANNELS` 表
+    /// （PR #4 那条分支）。两种形状都接受，但判定意图不变——两边的 `restart` 键集合严格
+    /// 相等。最终由跨语言锁 `tests/cross-language-channels.test.mjs` 接管（它按 Rust 的
+    /// `CONFIG_KEY_CHANNELS` 与 JS 的 `KEY_CHANNELS` 逐键比对）；届时这条退化成纯 Rust
+    /// 侧断言即可，别把它当成"前端硬编码白名单"的长期证据。
     #[test]
     fn restart_channel_matches_the_frontend_hint() {
         const RESTART_KEYS: [&str; 3] = [
@@ -5675,13 +5702,54 @@ mod tests {
         );
 
         let js = include_str!("../../ui/settings/settings-page.js");
-        assert!(js.contains("重启程序后生效"), "设置页必须保留重启提示文案");
-        for key in RESTART_KEYS {
-            assert!(
-                js.contains(&format!("'{key}'")),
-                "设置页的重启提示白名单缺 {key}"
+
+        // 旧形状（main 现状）：`commit()` 里三个 `path === 'shell.x'` 分支 + 一句统一提示。
+        let old_shape = js.contains("重启程序后生效")
+            && RESTART_KEYS
+                .iter()
+                .all(|k| js.contains(&format!("path === '{k}'")));
+        if old_shape {
+            // 只看 `commit()` 里挂着这句提示的**条件块**：文件里别处还有
+            // `path === 'shell.webviewProxy'`（代理格式预检），不能全文件计数。
+            let notice_at = js
+                .find("重启程序后生效")
+                .expect("旧形状必须有重启提示文案");
+            let block_start = js[..notice_at]
+                .rfind("if (ok &&")
+                .expect("旧形状的重启提示必须挂在 commit() 的条件块里");
+            let block = &js[block_start..notice_at];
+            assert_eq!(
+                block.matches("path === 'shell.").count(),
+                3,
+                "旧形状的重启提示只能覆盖这三个键（多一个少一个都算集合不一致）"
             );
+            for key in RESTART_KEYS {
+                assert!(
+                    block.contains(&format!("path === '{key}'")),
+                    "设置页的重启提示白名单缺 {key}"
+                );
+            }
+            return;
         }
+
+        // 新形状：解析 `KEY_CHANNELS`，`restart` 的键集合必须与 Rust 侧严格相等。
+        let channels = frontend_channels(js).unwrap_or_else(|| {
+            panic!(
+                "设置页既没有旧的重启提示块，也没有可解析的 KEY_CHANNELS 表——\
+                 不允许「查不到就放行」，RestartApp 集合因此无法校验"
+            )
+        });
+        let mut js_restart: Vec<&str> = channels
+            .iter()
+            .filter(|(_, value)| value == "restart")
+            .map(|(key, _)| key.as_str())
+            .collect();
+        js_restart.sort_unstable();
+        let expect_sorted: Vec<&str> = expect.clone();
+        assert_eq!(
+            js_restart, expect_sorted,
+            "前端的 restart 提示集合必须与 Rust 的 RestartApp 集合完全一致"
+        );
     }
 
     /// L6：`Immediate` 里的 `shell.*` == `apply_to_page` 推送的两个页面键 ∪ 宿主自己的
