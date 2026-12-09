@@ -101,7 +101,7 @@ pub const APP_ITEMS_TYPE: &str = "FNOS_GET_LAUNCHPAD_APP_ITEMS";
 /// 它们不是两种东西——必须走同一条上行通道（详见 [`is_app_items_report`] 的分流论证）。
 pub const APP_ITEMS_TITLES_TYPE: &str = "FNOS_GET_LAUNCHPAD_APP_TITLES";
 
-/// 进「应用项列表」槽位的 `type` 集合（`ui/settings/app.js` 的 `APP_ITEM_REPORT_TYPES`
+/// 进「应用项列表」槽位的 `type` 集合（`ui/settings/page-items.js` 的 `APP_ITEM_REPORT_TYPES`
 /// 必须与它集合相等，`tests/contract.test.mjs` 逐字锁着这件事）。
 pub const APP_ITEMS_TYPES: [&str; 2] = [APP_ITEMS_TYPE, APP_ITEMS_TITLES_TYPE];
 
@@ -110,7 +110,8 @@ pub const APP_ITEMS_TYPES: [&str; 2] = [APP_ITEMS_TYPE, APP_ITEMS_TITLES_TYPE];
 /// ## 为什么必须分流（T13b 审计发现）
 ///
 /// T13a 的状态条强态只有一条判据：**最近一次**上报是 `FNOS_INJECTION_TRIGGERED` 且
-/// `dir == 'out'`（`ui/settings/status.js::reportVerdict`）。而 T13b 让 shim 在「完美图标
+/// `dir == 'out'`（T13a 时是 `ui/settings/status.js::reportVerdict` 的状态条判据；该文件已删，
+/// 设置页自建后状态条退役，槽位只供 `get_page_report` 的消费方使用）。而 T13b 让 shim 在「完美图标
 /// 已启用」时主动向上游要应用项列表，于是同一页面上会先后出现三类上报：
 ///
 /// 1. `FNOS_INJECTION_TRIGGERED`（`dir:'out'`，页面加载后上游自己发出）→ 强态；
@@ -127,7 +128,8 @@ pub const APP_ITEMS_TYPES: [&str; 2] = [APP_ITEMS_TYPE, APP_ITEMS_TITLES_TYPE];
 ///
 /// 注意 `dir` **不**参与分流：请求与应答都属于「应用项列表」这件事，设置窗按 `dir` 区分
 /// 「已经问过、还没有可用应答」与「拿到了应答但形状不对」（T14b 起这份文案的判据在
-/// `ui/settings/app.js::appItemsAnswer`；说明文字由 `chrome-shim.js` 的可见说明框给出）。
+/// `ui/settings/settings-page.js::loadIconItems`；说明文字经 `state.iconItemsNote` 渲染到
+/// `#iconItemsHint`）。
 ///
 /// ## 为什么 `FNOS_GET_LAUNCHPAD_APP_TITLES` 也算（fix round 1 / Minor 4）
 ///
@@ -460,7 +462,8 @@ pub fn accept_chunk(
 
 /// 校验一条上报体；通过则返回解析后的 JSON 对象（**原样**，不改一个字段）。
 ///
-/// 刻意**不**在这里深挖载荷结构（`payload` 的形状由消费方 `ui/settings/status.js` 判定，
+/// 刻意**不**在这里深挖载荷结构（`payload` 的形状由消费方 `ui/settings/page-items.js` 的
+/// `appItemsFromReport` / `isTooLargeReport` 判定，
 /// 那里对 `dir` 用的是**严格等于** `'out'` 的比较）：宿主这一层只回答「这是不是一个我们能
 /// 安全放进内存、并在设置窗里读出来的东西」。越靠前卡死，后面能戳到的东西越少：
 /// 长度 → JSON → 对象 → `type` 白名单。
