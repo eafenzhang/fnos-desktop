@@ -25,6 +25,11 @@ use tauri::Manager;
 pub const MAIN_WINDOW: &str = "main";
 
 fn main() {
+    // 启动耗时埋点的起点：必须是**第一件事**（后面读配置、装 WebView2 参数都在计时内）。
+    // 与 `commands::record_startup_timing` 配对，格式见 docs/analysis/2026-12-09-启动耗时埋点.md。
+    let process_start = std::time::Instant::now();
+    commands::mark_process_start(process_start);
+
     // 登录自启（`autostart.rs` 写的 Run 值）带 `--minimized`；用户也可在设置里选
     // 「启动时最小化」。窗口照常建、页面照常加载，但不显示——托盘是唯一入口。
     let launch_args: Vec<String> = std::env::args().collect();
