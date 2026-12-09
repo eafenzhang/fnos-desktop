@@ -12,6 +12,8 @@ use crate::paths;
 use crate::report;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::sync::OnceLock;
 use crate::logfile::flog;
 
 pub const SHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -477,6 +479,137 @@ pub fn script_fingerprint(cfg: &Config) -> String {
     .unwrap_or_default()
 }
 
+/// `assets` 段（9 个文本资源，约 289 KB）的 JSON——静态，进程内只序列化一次。
+///
+/// 未缓存时每次装配都要把这 289 KB 的 CSS / mod.js 重新转义一遍（本机实测 **9.7 ms**），
+/// 而它与配置**完全无关**：同样的字节被算了几十遍。
+fn assets_json() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut map = serde_json::Map::new();
+        for (name, text) in assets().files {
+            map.insert((*name).to_string(), json!(text));
+        }
+        serde_json::to_string(&Value::Object(map)).expect("assets 全是字符串，必然可序列化")
+    })
+}
+
+/// 14 个完美图标的 `data:image/png;base64,…`（base64 只做一次：1.07 MB / 实测 23.6 ms）。
+fn prefect_icon_urls() -> &'static [(&'static str, String)] {
+    static CACHE: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            prefect_icons()
+                .iter()
+                .map(|(key, bytes)| (*key, format!("data:image/png;base64,{}", base64::encode(bytes))))
+                .collect()
+        })
+        .as_slice()
+}
+
+/// `binaryAssets` 里**只有图标**时的整段 JSON（转义 1.07 MB / 实测 34.6 ms，只做一次）。
+fn prefect_binary_json() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut map = serde_json::Map::new();
+        for (key, url) in prefect_icon_urls() {
+            map.insert((*key).to_string(), Value::String(url.clone()));
+        }
+        serde_json::to_string(&Value::Object(map)).expect("图标 URL 全是字符串，必然可序列化")
+    })
+}
+
+/// `window.__FNOS_SHELL__ = {…};` 之后的**静态尾巴**：本壳 7 个 inject 脚本 + 上游
+/// `content-script.js` 的包装壳。与配置无关，只拼一次（省掉每次约 300 KB 的重复拷贝）。
+fn static_tail() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let content = wrap_upstream(CONTENT_SCRIPT_JS);
+        format!(
+            "{SHIM_JS}\n{BOOTSTRAP_JS}\n{PERF_JS}\n{DOCK_JS}\n{KEEPALIVE_JS}\n\
+             {WINDOWPOS_JS}\n{KEYS_JS}\n{content}\n"
+        )
+    })
+}
+
+/// `binaryAssets` 段：图标按需、壁纸有则带上。返回 `None` = 整个键不出现
+///（不是空对象——默认载荷必须与 T13a 逐字节一致）。
+fn binary_assets_json(
+    cfg: &Config,
+    wallpaper: Option<&WallpaperAsset>,
+) -> Option<Cow<'static, str>> {
+    match (perfect_icon_enabled(cfg), wallpaper) {
+        (false, None) => None,
+        // 最常见的一种：只开图标、没有壁纸 → 直接复用缓存好的整段 JSON
+        (true, None) => Some(Cow::Borrowed(prefect_binary_json())),
+        // 有壁纸（或壁纸+图标）时才现拼：壁纸本身是动态的，没法整段缓存
+        _ => {
+            let mut map = serde_json::Map::new();
+            if perfect_icon_enabled(cfg) {
+                for (key, url) in prefect_icon_urls() {
+                    map.insert((*key).to_string(), Value::String(url.clone()));
+                }
+            }
+            if let Some(asset) = wallpaper {
+                map.insert(asset.key.clone(), json!(asset.data_url()));
+            }
+            Some(Cow::Owned(
+                serde_json::to_string(&Value::Object(map)).expect("binaryAssets 必然可序列化"),
+            ))
+        }
+    }
+}
+
+/// 配置段 JSON（`window.__FNOS_SHELL__ =` 右边那个对象）。
+///
+/// **键序必须与 `serde_json::Map`（BTreeMap）的升序一致**：`assets` < `binaryAssets` <
+/// `local` < `meta` < `mods` < `shell`。逐字节等价由测试
+/// `assembled_script_is_byte_identical_to_reference` 锁着（对拍优化前的实现）。
+fn payload_json_string(cfg: &Config, wallpaper: Option<&WallpaperAsset>) -> String {
+    let mut estimate = assets_json().len() + 4096;
+    if perfect_icon_enabled(cfg) {
+        estimate += prefect_binary_json().len();
+    }
+    if let Some(asset) = wallpaper {
+        estimate += asset.bytes.len() / 3 * 4 + 128;
+    }
+    let mut out = String::with_capacity(estimate);
+
+    out.push_str("{\"assets\":");
+    out.push_str(assets_json());
+    if let Some(binary) = binary_assets_json(cfg, wallpaper) {
+        out.push_str(",\"binaryAssets\":");
+        out.push_str(binary.as_ref());
+    }
+    out.push_str(",\"local\":");
+    out.push_str(&small_json(&json!(&cfg.local)));
+    out.push_str(",\"meta\":");
+    out.push_str(&small_json(&json!(Meta {
+        shell_version: SHELL_VERSION,
+        mods_commit: MODS_COMMIT,
+        mods_version: MODS_VERSION,
+    })));
+    out.push_str(",\"mods\":");
+    out.push_str(&small_json(&json!(&cfg.mods)));
+    // shell 段**只发页面真正消费的键**（T14c）。`ShellConfig` 里的 homeUrl / nasUrl /
+    // window 是宿主私有（页面没有理由拿到），所以这里手写一个窄对象，而不是把整个
+    // ShellConfig 序列化下去。消费方：`inject/dock.js`（初始态）与 shim 转调的
+    // `__FNOS_APPLY_SHELL__`（免刷新态，`commands::apply_to_page`）。
+    out.push_str(",\"shell\":");
+    out.push_str(&small_json(&json!({
+        "dockAutoHide": cfg.shell.dock_auto_hide,
+        // T14c：登录保活心跳的间隔（分钟；0 = 关闭）。消费方 `inject/keepalive.js`。
+        "keepAliveMinutes": cfg.shell.keep_alive_minutes,
+    })));
+    out.push('}');
+    out
+}
+
+/// 小对象的序列化（走同一个 serde_json，保证转义与键序与优化前完全一致）。
+fn small_json(value: &Value) -> String {
+    serde_json::to_string(value).expect("payload 片段是 serde Value，必然可序列化")
+}
+
 /// [`build_init_script`] 的**纯**内核：壁纸由调用方先读好（生产走 [`load_wallpaper`]，
 /// 单测直接喂一个 [`WallpaperAsset`] 或 `None`）。这样「读文件」不会污染单测的封闭性。
 ///
@@ -487,83 +620,24 @@ pub fn script_fingerprint(cfg: &Config) -> String {
 /// 2. **键小写**：shim 的 `assetIndex` 用小写键（`shim.js` 的 `String(k).toLowerCase()`），
 ///    而磁盘上的文件名有 camelCase（`panIndex.png`）。载荷里统一成小写，
 ///    与上游 `launchpadIconRedrawMap` 的规范写法（`prefect_icon/panindex.png`）也一致。
+///
+/// ## 性能（2026-12-09 性能轮）
+///
+/// 三段与配置无关的大字节（`assets` 289 KB、图标 base64 1.07 MB、脚本尾巴 300 KB）改成
+/// 进程级 `OnceLock` 缓存；有壁纸时壁纸段仍是现拼。输出与优化前**逐字节相同**（对拍测试）。
 pub fn build_init_script_with(cfg: &Config, wallpaper: Option<WallpaperAsset>) -> String {
     if !cfg.shell.inject_enabled {
         return String::new();
     }
-
-    // 文本资源（CSS / mod.js / icon-map.json）：`binaryAssets` 专属二进制，不进这里。
-    let mut asset_map = serde_json::Map::new();
-    for (name, text) in assets().files {
-        asset_map.insert((*name).to_string(), json!(text));
-    }
-
-    // 二进制资源：图标按需 + 壁纸有则带上。值为**完整** data URL（shim 对 `data:` 前缀原样透传）。
-    let mut binary_map = serde_json::Map::new();
-    if perfect_icon_enabled(cfg) {
-        for (key, bytes) in prefect_icons() {
-            binary_map.insert(
-                (*key).to_string(),
-                json!(format!("data:image/png;base64,{}", base64::encode(bytes))),
-            );
-        }
-    }
-    if let Some(asset) = &wallpaper {
-        binary_map.insert(asset.key.clone(), json!(asset.data_url()));
-    }
-
-    let mut payload = serde_json::Map::new();
-    payload.insert(
-        "meta".into(),
-        json!(Meta {
-            shell_version: SHELL_VERSION,
-            mods_commit: MODS_COMMIT,
-            mods_version: MODS_VERSION,
-        }),
-    );
-    payload.insert("mods".into(), json!(&cfg.mods));
-    payload.insert("local".into(), json!(&cfg.local));
-    // shell 段**只发页面真正消费的键**（T14c）。`ShellConfig` 里的 homeUrl / nasUrl /
-    // window 是宿主私有（页面没有理由拿到），所以这里手写一个窄对象，而不是把整个
-    // ShellConfig 序列化下去。消费方：`inject/dock.js`（初始态）与 shim 转调的
-    // `__FNOS_APPLY_SHELL__`（免刷新态，`commands::apply_to_page`）。
-    payload.insert(
-        "shell".into(),
-        json!({
-            "dockAutoHide": cfg.shell.dock_auto_hide,
-            // T14c：登录保活心跳的间隔（分钟；0 = 关闭）。消费方 `inject/keepalive.js`。
-            "keepAliveMinutes": cfg.shell.keep_alive_minutes,
-        }),
-    );
-    payload.insert("assets".into(), Value::Object(asset_map));
-    if !binary_map.is_empty() {
-        payload.insert("binaryAssets".into(), Value::Object(binary_map));
-    }
-    let payload = Value::Object(payload);
-
+    let payload = payload_json_string(cfg, wallpaper.as_ref());
     format!(
         "/* fnOS Desktop Shell init script v{ver} (mods {commit}) */\n\
          window.__FNOS_SHELL__ = {payload};\n\
-         {shim}\n\
-         {boot}\n\
-         {perf}\n\
-         {dock}\n\
-         {keepalive}\n\
-         {windowpos}\n\
-         {keys}\n\
-         {content}\n",
+         {tail}",
         ver = SHELL_VERSION,
         commit = MODS_COMMIT,
-        payload = serde_json::to_string(&payload)
-            .expect("payload is a serde Value and always serializes"),
-        shim = SHIM_JS,
-        boot = BOOTSTRAP_JS,
-        perf = PERF_JS,
-        dock = DOCK_JS,
-        keepalive = KEEPALIVE_JS,
-        windowpos = WINDOWPOS_JS,
-        keys = KEYS_JS,
-        content = wrap_upstream(CONTENT_SCRIPT_JS),
+        payload = payload,
+        tail = static_tail(),
     )
 }
 
@@ -1747,5 +1821,270 @@ mod tests {
         c.shell.nas_url = "https://nas2.example.com/".into();
         c.shell.window.w += 100.0;
         assert_eq!(fp, script_fingerprint(&c), "宿主私有键不得影响脚本指纹");
+    }
+
+    /// **优化前**的装配实现（Value + 一次 `to_string`），只用于逐字节对拍。
+    ///
+    /// 性能轮把三段与配置无关的大字节改成进程级缓存 + 手拼键序，这段就是"改之前"的
+    /// 权威定义：两份输出必须逐字节相同，页面拿到的载荷才算没变。
+    fn reference_init_script(cfg: &Config, wallpaper: Option<WallpaperAsset>) -> String {
+        if !cfg.shell.inject_enabled {
+            return String::new();
+        }
+        let mut asset_map = serde_json::Map::new();
+        for (name, text) in assets().files {
+            asset_map.insert((*name).to_string(), json!(text));
+        }
+        let mut binary_map = serde_json::Map::new();
+        if perfect_icon_enabled(cfg) {
+            for (key, bytes) in prefect_icons() {
+                binary_map.insert(
+                    (*key).to_string(),
+                    json!(format!("data:image/png;base64,{}", base64::encode(bytes))),
+                );
+            }
+        }
+        if let Some(asset) = &wallpaper {
+            binary_map.insert(asset.key.clone(), json!(asset.data_url()));
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "meta".into(),
+            json!(Meta {
+                shell_version: SHELL_VERSION,
+                mods_commit: MODS_COMMIT,
+                mods_version: MODS_VERSION,
+            }),
+        );
+        payload.insert("mods".into(), json!(&cfg.mods));
+        payload.insert("local".into(), json!(&cfg.local));
+        payload.insert(
+            "shell".into(),
+            json!({
+                "dockAutoHide": cfg.shell.dock_auto_hide,
+                "keepAliveMinutes": cfg.shell.keep_alive_minutes,
+            }),
+        );
+        payload.insert("assets".into(), Value::Object(asset_map));
+        if !binary_map.is_empty() {
+            payload.insert("binaryAssets".into(), Value::Object(binary_map));
+        }
+        let payload = Value::Object(payload);
+        format!(
+            "/* fnOS Desktop Shell init script v{ver} (mods {commit}) */\n\
+             window.__FNOS_SHELL__ = {payload};\n\
+             {shim}\n\
+             {boot}\n\
+             {perf}\n\
+             {dock}\n\
+             {keepalive}\n\
+             {windowpos}\n\
+             {keys}\n\
+             {content}\n",
+            ver = SHELL_VERSION,
+            commit = MODS_COMMIT,
+            payload = serde_json::to_string(&payload)
+                .expect("payload is a serde Value and always serializes"),
+            shim = SHIM_JS,
+            boot = BOOTSTRAP_JS,
+            perf = PERF_JS,
+            dock = DOCK_JS,
+            keepalive = KEEPALIVE_JS,
+            windowpos = WINDOWPOS_JS,
+            keys = KEYS_JS,
+            content = wrap_upstream(CONTENT_SCRIPT_JS),
+        )
+    }
+
+    /// 性能轮的安全网：三段静态缓存 + 手拼键序之后，输出必须与优化前**逐字节相同**。
+    ///
+    /// 覆盖 7 种形态：默认 / 只开图标 / 图标+壁纸 / 只壁纸 / 注入关态 / 需要转义的
+    /// 字符串（引号、换行、反斜杠、中文、emoji）/ 只靠 `redrawMap` 触发图标。
+    #[test]
+    fn assembled_script_is_byte_identical_to_reference() {
+        let mut icons = Config::default();
+        icons.mods.launchpad_icon_scale_enabled = true;
+        let mut icons_wall = icons.clone();
+        icons_wall.local.login_wallpaper_file_name = Some("wall-x.png".into());
+        let mut wall_only = Config::default();
+        wall_only.local.login_wallpaper_file_name = Some("wall-y.JPG".into());
+        let mut off = Config::default();
+        off.shell.inject_enabled = false;
+        let mut nasty = Config::default();
+        nasty.local.custom_css_code = "body{content:\"a\\b\"}\n/* 中文 */ 🚀".into();
+        nasty.local.custom_js_code = "alert('x');\n// \\ \"".into();
+        nasty.mods.font_url = "https://example.com/f.woff2?a=1&b=2".into();
+        let mut redraw = Config::default();
+        redraw
+            .mods
+            .launchpad_icon_redraw_map
+            .insert("x".into(), "prefect_icon/alist.png".into());
+
+        let wall_png = WallpaperAsset {
+            key: "wall-x.png".into(),
+            mime: "image/png",
+            bytes: vec![0x89; 4096],
+        };
+        let wall_jpg = WallpaperAsset {
+            key: "wall-y.jpg".into(),
+            mime: "image/jpeg",
+            bytes: vec![0xff; 31],
+        };
+
+        let cases: [(&str, Config, Option<WallpaperAsset>); 7] = [
+            ("default", Config::default(), None),
+            ("icons", icons, None),
+            ("icons+wallpaper", icons_wall, Some(wall_png)),
+            ("wallpaper-only", wall_only, Some(wall_jpg)),
+            ("inject-off", off, None),
+            ("escaping", nasty, None),
+            ("icons-via-redraw-map", redraw, None),
+        ];
+        for (name, cfg, wall) in cases {
+            assert_eq!(
+                build_init_script_with(&cfg, wall.clone()),
+                reference_init_script(&cfg, wall),
+                "装配结果必须与优化前逐字节相同：{name}"
+            );
+        }
+    }
+
+    // ---- 性能基线：分档字节 + 装配耗时 ----
+    // 数字写进 `docs/analysis/2026-12-09-性能基线.md`；这里只**打印**耗时
+    // （`cargo test -- --nocapture` 可见），断言只锁字节恒等关系，不锁时间。
+
+    /// n 次取中位数（微秒）。先 warmup 一次，避免首次分配污染。
+    fn median_micros(n: usize, mut f: impl FnMut() -> usize) -> f64 {
+        std::hint::black_box(f());
+        let mut samples: Vec<f64> = (0..n)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                std::hint::black_box(f());
+                t.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        samples.sort_by(|a, b| a.partial_cmp(b).expect("耗时不会出现 NaN"));
+        samples[samples.len() / 2]
+    }
+
+    /// 载荷分档 + 装配耗时基线。
+    ///
+    /// 「档」= 实际发布出去的那几段：上游 9 个文本资源、`content-script.js`、本壳 7 个
+    /// `inject/*.js`、完美图标 PNG（base64 后）、导入壁纸。断言锁的是**恒等关系**：
+    /// 关态 0 字节、开图标后增量落在 1.0–1.2 MB、壁纸真的进载荷——不锁具体毫秒数。
+    #[test]
+    fn payload_tiers_and_assembly_cost() {
+        // 冷启动首装配：本进程里**第一次**调用 = 三处缓存都还没建（图标档，最坏情况）。
+        // 必须在任何 `script()` / `build_init_script_with()` 调用之前，否则测到的是热路径。
+        let mut warm_icons = Config::default();
+        warm_icons.mods.launchpad_icon_scale_enabled = true;
+        let t_cold = {
+            let t = std::time::Instant::now();
+            std::hint::black_box(build_init_script_with(&warm_icons, None).len());
+            t.elapsed().as_secs_f64() * 1e6
+        };
+
+        let text_bytes: usize = assets().files.iter().map(|(_, s)| s.len()).sum();
+        let inject_bytes = SHIM_JS.len()
+            + BOOTSTRAP_JS.len()
+            + PERF_JS.len()
+            + DOCK_JS.len()
+            + KEEPALIVE_JS.len()
+            + WINDOWPOS_JS.len()
+            + KEYS_JS.len();
+        let icons_raw: usize = prefect_icons().iter().map(|(_, b)| b.len()).sum();
+        let icons_b64: usize = prefect_icons()
+            .iter()
+            .map(|(_, b)| base64::encode(b).len())
+            .sum();
+        let core_len = build_core_script().len();
+
+        let base_cfg = Config::default();
+        let mut icons_cfg = Config::default();
+        icons_cfg.mods.launchpad_icon_scale_enabled = true;
+        let mut icons_wall_cfg = icons_cfg.clone();
+        icons_wall_cfg.local.login_wallpaper_file_name = Some("wall-perf.png".into());
+        // 1 MiB 合成壁纸：只为字节/耗时口径，与真实图片内容无关。
+        let wall = WallpaperAsset {
+            key: "wall-perf.png".into(),
+            mime: "image/png",
+            bytes: vec![0x89; 1024 * 1024],
+        };
+
+        let base_len = script(&base_cfg).len();
+        let icons_len = script(&icons_cfg).len();
+        let icons_wall_len = build_init_script_with(&icons_wall_cfg, Some(wall.clone())).len();
+        let mut off = Config::default();
+        off.shell.inject_enabled = false;
+        assert_eq!(script(&off).len(), 0, "注入关态必须一个字节都不产生");
+
+        println!(
+            "PERF bytes text_assets={text_bytes} content_script={} inject_js={inject_bytes} \
+             icons_raw={icons_raw} icons_base64={icons_b64}",
+            CONTENT_SCRIPT_JS.len()
+        );
+        println!(
+            "PERF bytes script_base={base_len} script_icons={icons_len} \
+             script_icons_plus_1mib_wallpaper={icons_wall_len} script_core={core_len}"
+        );
+
+        let n = 30;
+        let t_base = median_micros(n, || script(&base_cfg).len());
+        let t_icons = median_micros(n, || script(&icons_cfg).len());
+        let t_icons_wall = median_micros(n, || {
+            build_init_script_with(&icons_wall_cfg, Some(wall.clone())).len()
+        });
+        let t_fp = median_micros(200, || script_fingerprint(&icons_cfg).len());
+        let t_core = median_micros(200, || build_core_script().len());
+        // A/B：同一进程里直接对拍优化前实现（reference）与优化后实现。
+        let t_ref_base = median_micros(n, || reference_init_script(&base_cfg, None).len());
+        let t_ref_icons = median_micros(n, || reference_init_script(&icons_cfg, None).len());
+        let probe = script(&icons_cfg);
+        let t_clone = median_micros(200, || probe.clone().len());
+        let t_wall_clone = median_micros(50, || wall.clone().bytes.len());
+        // 折开看两段热点：14 张 PNG 的 base64 编码、以及把大字符串转义进 JSON。
+        let icon_urls: Vec<(&str, String)> = prefect_icons()
+            .iter()
+            .map(|(k, b)| (*k, format!("data:image/png;base64,{}", base64::encode(b))))
+            .collect();
+        let t_encode = median_micros(n, || {
+            prefect_icons()
+                .iter()
+                .map(|(_, b)| base64::encode(b).len())
+                .sum()
+        });
+        let t_escape_icons = median_micros(n, || {
+            let map: serde_json::Map<String, Value> = icon_urls
+                .iter()
+                .map(|(k, v)| (k.to_string(), json!(v)))
+                .collect();
+            serde_json::to_string(&Value::Object(map)).unwrap().len()
+        });
+        let t_escape_assets = median_micros(n, || {
+            let map: serde_json::Map<String, Value> = assets()
+                .files
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), json!(v)))
+                .collect();
+            serde_json::to_string(&Value::Object(map)).unwrap().len()
+        });
+        println!(
+            "PERF median_us cold_first_icons={t_cold:.1} base={t_base:.1} icons={t_icons:.1} \
+             icons_plus_1mib_wallpaper={t_icons_wall:.1} fingerprint={t_fp:.1} \
+             core={t_core:.1} clone_{}={t_clone:.1} clone_1mib_wallpaper={t_wall_clone:.1} \
+             icons_base64_encode={t_encode:.1} icons_json_escape={t_escape_icons:.1} \
+             assets_json_escape={t_escape_assets:.1} \
+             ref_base={t_ref_base:.1} ref_icons={t_ref_icons:.1}",
+            probe.len()
+        );
+
+        // 恒等关系（不锁时间）
+        assert!(core_len < inject_bytes + 200, "核心档 = keys.js + 头部");
+        assert!(
+            (1_000_000..1_200_000).contains(&(icons_len - base_len)),
+            "开完美图标后的增量应约 1.07 MB，实测 {}",
+            icons_len - base_len
+        );
+        assert!(icons_wall_len > icons_len, "壁纸必须真的进载荷");
     }
 }
