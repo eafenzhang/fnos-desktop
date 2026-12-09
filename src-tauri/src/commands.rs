@@ -5679,6 +5679,31 @@ mod tests {
         }
     }
 
+    /// 解析 `settings-page.js` 的 `CHANNEL_HINTS.restart.text`（新形状的行内提示文案）。
+    ///
+    /// 只认**行首是 `restart:`** 的那一条（别的通道里也有 `restart: false` 字段），
+    /// 取它 `text:` 后面第一个引号串。取不到返回 `None`——由调用方 panic，不允许静默放行。
+    fn frontend_restart_hint_text(js: &str) -> Option<String> {
+        let start = js.find("CHANNEL_HINTS = {")?;
+        let end = js[start..].find("};")? + start;
+        for line in js[start..end].lines() {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("restart:") {
+                continue;
+            }
+            let after = trimmed.split("text:").nth(1)?;
+            let after = after.trim_start();
+            let quote = after.chars().next()?;
+            if quote != '\'' && quote != '"' {
+                return None;
+            }
+            let body = &after[1..];
+            let close = body.find(quote)?;
+            return Some(body[..close].to_string());
+        }
+        None
+    }
+
     /// L5：`RestartApp` 集合必须与**前端重启提示集合**完全一致（多一个少一个都红）。
     ///
     /// ⚠️ **这是过渡形态**：前端正从「`commit()` 里硬编码三元 if」迁到 `KEY_CHANNELS` 表
@@ -5749,6 +5774,17 @@ mod tests {
         assert_eq!(
             js_restart, expect_sorted,
             "前端的 restart 提示集合必须与 Rust 的 RestartApp 集合完全一致"
+        );
+
+        // 文案也是契约的一半：三个键标了 restart，却没有一句「要重启」的提示，
+        // 用户仍然会觉得「改了没反应」。旧形状这句是 toast「已保存，重启程序后生效」，
+        // 新形状是 `CHANNEL_HINTS.restart.text`——只锁语义（含「重启」），不锁具体措辞。
+        let hint = frontend_restart_hint_text(js).unwrap_or_else(|| {
+            panic!("新形状必须提供 CHANNEL_HINTS.restart 的行内提示文案（不允许静默放行）")
+        });
+        assert!(
+            hint.contains("重启"),
+            "restart 档的提示文案必须说明「需要重启」，实际是：{hint:?}"
         );
     }
 
