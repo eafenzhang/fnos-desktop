@@ -57,10 +57,15 @@
       <span id="configErrorText"></span>
       <button class="btn" id="configErrorRetry" type="button">重试读取</button>
     </div>
+    <!-- 搜索无结果时的空态：命中的行全被隐藏时也要有一句话，不能只剩空白。 -->
+    <p class="search-empty" id="searchEmpty" hidden>没有匹配的设置项</p>
     <!-- ================= 通用 ================= -->
     <section class="panel active" data-panel="general" aria-label="通用">
       <div class="panel-head">
-        <h1>通用</h1>
+        <div class="panel-heading">
+          <h1>通用</h1>
+          <p class="panel-desc">启动、托盘、桌面地址与证书；大多数改动即时生效，少数需要重启。</p>
+        </div>
         <div class="panel-actions">
           <button class="btn" data-reset-scope="shell">恢复通用默认</button>
           <button class="btn" data-action="open-config-dir">打开配置目录</button>
@@ -182,7 +187,7 @@
 
     <!-- ================= 外观 ================= -->
     <section class="panel" data-panel="appearance" aria-label="外观">
-      <div class="panel-head"><h1>外观</h1><button class="btn" data-reset-scope="mods">恢复外观与桌面默认</button></div>
+      <div class="panel-head"><div class="panel-heading"><h1>外观</h1><p class="panel-desc">主题色、字体与登录壁纸；保存后立即刷新桌面。</p></div><button class="btn" data-reset-scope="mods">恢复外观与桌面默认</button></div>
       <div class="card">
         <div class="row">
           <div class="row-main">
@@ -294,7 +299,7 @@
 
     <!-- ================= 桌面 ================= -->
     <section class="panel" data-panel="desktop" aria-label="桌面">
-      <div class="panel-head"><h1>桌面</h1><button class="btn" data-reset-scope="mods">恢复外观与桌面默认</button></div>
+      <div class="panel-head"><div class="panel-heading"><h1>桌面</h1><p class="panel-desc">启动台与图标的呈现方式；保存后立即刷新桌面。</p></div><button class="btn" data-reset-scope="mods">恢复外观与桌面默认</button></div>
       <div class="card">
         <div class="row">
           <div class="row-main">
@@ -353,7 +358,7 @@
 
     <!-- ================= 更新 ================= -->
     <section class="panel" data-panel="update" aria-label="更新">
-      <div class="panel-head"><h1>更新</h1></div>
+      <div class="panel-head"><div class="panel-heading"><h1>更新</h1><p class="panel-desc">检查并安装新版本；下载进度会实时显示。</p></div></div>
       <div class="card">
         <div class="row">
           <div class="row-main">
@@ -405,7 +410,7 @@
 
     <!-- ================= 高级 ================= -->
     <section class="panel" data-panel="advanced" aria-label="高级">
-      <div class="panel-head"><h1>高级</h1></div>
+      <div class="panel-head"><div class="panel-heading"><h1>高级</h1><p class="panel-desc">页面代理、自定义代码与诊断工具；改动前请读每项说明。</p></div></div>
       <div class="card">
         <div class="row">
           <div class="row-main">
@@ -495,7 +500,7 @@
 
     <!-- ================= 关于 ================= -->
     <section class="panel" data-panel="about" aria-label="关于">
-      <div class="panel-head"><h1>关于</h1></div>
+      <div class="panel-head"><div class="panel-heading"><h1>关于</h1><p class="panel-desc">版本信息、配置路径与许可声明。</p></div></div>
       <div class="card">
         <div class="row">
           <div class="row-main">
