@@ -494,29 +494,82 @@ fn assets_json() -> &'static str {
     })
 }
 
-/// 14 个完美图标的 `data:image/png;base64,…`（base64 只做一次：1.07 MB / 实测 23.6 ms）。
-fn prefect_icon_urls() -> &'static [(&'static str, String)] {
+/// 14 个完美图标的 JSON 成员（`"<key>":"data:image/png;base64,…"`，已转义），按 key 升序。
+///
+/// 与 [`prefect_binary_json`] 的关系：后者 = `{` + 这些成员用 `,` 连起来 + `}`
+/// （`serde_json::Map` 是 BTreeMap，键序必须升序，输出才与优化前逐字节一致）。
+fn prefect_icon_members() -> &'static [(&'static str, String)] {
     static CACHE: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            prefect_icons()
+            let mut members: Vec<(&'static str, String)> = prefect_icons()
                 .iter()
-                .map(|(key, bytes)| (*key, format!("data:image/png;base64,{}", base64::encode(bytes))))
-                .collect()
+                .map(|(key, bytes)| {
+                    let url = format!("data:image/png;base64,{}", base64::encode(bytes));
+                    let member = format!(
+                        "{}:{}",
+                        serde_json::to_string(key).expect("键都是 ASCII 文件名"),
+                        serde_json::to_string(&url).expect("data URL 必然可序列化"),
+                    );
+                    (*key, member)
+                })
+                .collect();
+            members.sort_by(|a, b| a.0.cmp(b.0));
+            members
         })
         .as_slice()
 }
 
-/// `binaryAssets` 里**只有图标**时的整段 JSON（转义 1.07 MB / 实测 34.6 ms，只做一次）。
+/// `binaryAssets` 里**只有图标**时的整段 JSON（base64 + 转义 + 拼接，总共只做一次）。
 fn prefect_binary_json() -> &'static str {
     static CACHE: OnceLock<String> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let mut map = serde_json::Map::new();
-        for (key, url) in prefect_icon_urls() {
-            map.insert((*key).to_string(), Value::String(url.clone()));
+        let mut out = String::with_capacity(1_100_000);
+        out.push('{');
+        for (i, (_, member)) in prefect_icon_members().iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(member);
         }
-        serde_json::to_string(&Value::Object(map)).expect("图标 URL 全是字符串，必然可序列化")
+        out.push('}');
+        out
     })
+}
+
+/// 壁纸成员的缓存槽：`(缓存键, JSON 成员)`。
+///
+/// 单条就够：一个进程同一时间只有一张登录壁纸在用（换图必然换名，见 [`wallpaper_member`]）。
+type WallpaperCacheSlot = std::sync::Mutex<Option<(String, std::sync::Arc<str>)>>;
+
+/// 一个登录壁纸的 JSON 成员（`"<key>":"data:<mime>;base64,…"`），**按壁纸指纹做单条缓存**。
+///
+/// 缓存键 = 文件名 + mime + 字节数。为什么够用：导入路径落盘的名字由
+/// `config::stored_wallpaper_name` 生成，**名字里带内容指纹**，「换了图」必然换名
+/// （`script_fingerprint` 用的也是同一个假设）；字节数再挡一层「同名但换了大小」。
+///
+/// 这样每次装配只付一次 base64（≤8 MiB）+ 一次转义，而不是每次都付。
+fn wallpaper_member(asset: &WallpaperAsset) -> std::sync::Arc<str> {
+    static CACHE: OnceLock<WallpaperCacheSlot> = OnceLock::new();
+    let key = format!("{}|{}|{}", asset.key, asset.mime, asset.bytes.len());
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().expect("壁纸缓存锁不会中毒");
+        if let Some((cached_key, member)) = guard.as_ref() {
+            if *cached_key == key {
+                return std::sync::Arc::clone(member);
+            }
+        }
+    }
+    // 锁外做 base64（最大 8 MiB，几十毫秒级），再做一次赋值。
+    let url = asset.data_url();
+    let member: std::sync::Arc<str> = std::sync::Arc::from(format!(
+        "{}:{}",
+        serde_json::to_string(&asset.key).expect("壁纸键来自磁盘文件名"),
+        serde_json::to_string(&url).expect("data URL 必然可序列化"),
+    ));
+    *cache.lock().expect("壁纸缓存锁不会中毒") = Some((key, std::sync::Arc::clone(&member)));
+    member
 }
 
 /// `window.__FNOS_SHELL__ = {…};` 之后的**静态尾巴**：本壳 7 个 inject 脚本 + 上游
@@ -542,20 +595,38 @@ fn binary_assets_json(
         (false, None) => None,
         // 最常见的一种：只开图标、没有壁纸 → 直接复用缓存好的整段 JSON
         (true, None) => Some(Cow::Borrowed(prefect_binary_json())),
-        // 有壁纸（或壁纸+图标）时才现拼：壁纸本身是动态的，没法整段缓存
+        // 有壁纸（或壁纸+图标）：图标成员与壁纸成员都是缓存好的，这里只做「按 key 合并」，
+        // 不再重新 base64 / 重新转义大字节。
         _ => {
-            let mut map = serde_json::Map::new();
-            if perfect_icon_enabled(cfg) {
-                for (key, url) in prefect_icon_urls() {
-                    map.insert((*key).to_string(), Value::String(url.clone()));
+            let icons_on = perfect_icon_enabled(cfg);
+            // 壁纸成员的缓存是 Arc：整个合并过程只借用、不复制这一大段 base64。
+            let wall_member = wallpaper.map(wallpaper_member);
+            let mut members: Vec<(&str, &str)> = Vec::new();
+            if icons_on {
+                for (key, member) in prefect_icon_members() {
+                    members.push((*key, member.as_str()));
                 }
             }
-            if let Some(asset) = wallpaper {
-                map.insert(asset.key.clone(), json!(asset.data_url()));
+            if let (Some(asset), Some(member)) = (wallpaper, wall_member.as_deref()) {
+                members.push((asset.key.as_str(), member));
             }
-            Some(Cow::Owned(
-                serde_json::to_string(&Value::Object(map)).expect("binaryAssets 必然可序列化"),
-            ))
+            // 键序升序（与 serde_json 的 BTreeMap 一致）
+            members.sort_by(|a, b| a.0.cmp(b.0));
+
+            let mut capacity = if icons_on { 1_100_000 } else { 64 };
+            if let Some(asset) = wallpaper {
+                capacity += asset.bytes.len() / 3 * 4 + 64;
+            }
+            let mut out = String::with_capacity(capacity);
+            out.push('{');
+            for (i, (_, member)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(member);
+            }
+            out.push('}');
+            Some(Cow::Owned(out))
         }
     }
 }
@@ -1898,8 +1969,9 @@ mod tests {
 
     /// 性能轮的安全网：三段静态缓存 + 手拼键序之后，输出必须与优化前**逐字节相同**。
     ///
-    /// 覆盖 7 种形态：默认 / 只开图标 / 图标+壁纸 / 只壁纸 / 注入关态 / 需要转义的
-    /// 字符串（引号、换行、反斜杠、中文、emoji）/ 只靠 `redrawMap` 触发图标。
+    /// 覆盖 9 种形态：默认 / 只开图标 / 图标+壁纸 / 只壁纸 / 注入关态 / 需要转义的
+    /// 字符串（引号、换行、反斜杠、中文、emoji）/ 只靠 `redrawMap` 触发图标 /
+    /// 图标 + 1 MiB 壁纸 / 仅 1 MiB 壁纸（大字节的合并顺序最容易写错）。
     #[test]
     fn assembled_script_is_byte_identical_to_reference() {
         let mut icons = Config::default();
@@ -1919,6 +1991,10 @@ mod tests {
             .mods
             .launchpad_icon_redraw_map
             .insert("x".into(), "prefect_icon/alist.png".into());
+        let mut icons_big_wall = icons.clone();
+        icons_big_wall.local.login_wallpaper_file_name = Some("wall-big.png".into());
+        let mut big_wall_only = Config::default();
+        big_wall_only.local.login_wallpaper_file_name = Some("wall-big-only.png".into());
 
         let wall_png = WallpaperAsset {
             key: "wall-x.png".into(),
@@ -1930,8 +2006,18 @@ mod tests {
             mime: "image/jpeg",
             bytes: vec![0xff; 31],
         };
+        let wall_big = WallpaperAsset {
+            key: "wall-big.png".into(),
+            mime: "image/png",
+            bytes: vec![0x89; 1024 * 1024],
+        };
+        let wall_big_only = WallpaperAsset {
+            key: "wall-big-only.png".into(),
+            mime: "image/png",
+            bytes: vec![0x42; 1024 * 1024],
+        };
 
-        let cases: [(&str, Config, Option<WallpaperAsset>); 7] = [
+        let cases: [(&str, Config, Option<WallpaperAsset>); 9] = [
             ("default", Config::default(), None),
             ("icons", icons, None),
             ("icons+wallpaper", icons_wall, Some(wall_png)),
@@ -1939,6 +2025,8 @@ mod tests {
             ("inject-off", off, None),
             ("escaping", nasty, None),
             ("icons-via-redraw-map", redraw, None),
+            ("icons+1mib-wallpaper", icons_big_wall, Some(wall_big)),
+            ("1mib-wallpaper-only", big_wall_only, Some(wall_big_only)),
         ];
         for (name, cfg, wall) in cases {
             assert_eq!(
@@ -2039,8 +2127,21 @@ mod tests {
         // A/B：同一进程里直接对拍优化前实现（reference）与优化后实现。
         let t_ref_base = median_micros(n, || reference_init_script(&base_cfg, None).len());
         let t_ref_icons = median_micros(n, || reference_init_script(&icons_cfg, None).len());
+        // 壁纸档 A/B：优化前每次重做 base64 + 转义；优化后只做「合并 + 一次拷贝」。
+        let t_ref_wall = median_micros(n, || {
+            reference_init_script(&icons_wall_cfg, Some(wall.clone())).len()
+        });
+        let t_wall_warm = median_micros(n, || {
+            build_init_script_with(&icons_wall_cfg, Some(wall.clone())).len()
+        });
         let probe = script(&icons_cfg);
         let t_clone = median_micros(200, || probe.clone().len());
+        // 缓存命中路径上的第二笔拷贝：wrap_origin_script 会把整段脚本再 format! 一次
+        // （Arc 化方案要的数据，见 docs/analysis/2026-12-09-Arc缓存设计.md）。
+        let origins = vec!["https://nas.example.com".to_string()];
+        let t_wrap = median_micros(200, || wrap_origin_script(&origins, &probe).len());
+        let base_probe = script(&base_cfg);
+        let t_wrap_base = median_micros(200, || wrap_origin_script(&origins, &base_probe).len());
         let t_wall_clone = median_micros(50, || wall.clone().bytes.len());
         // 折开看两段热点：14 张 PNG 的 base64 编码、以及把大字符串转义进 JSON。
         let icon_urls: Vec<(&str, String)> = prefect_icons()
@@ -2074,7 +2175,9 @@ mod tests {
              core={t_core:.1} clone_{}={t_clone:.1} clone_1mib_wallpaper={t_wall_clone:.1} \
              icons_base64_encode={t_encode:.1} icons_json_escape={t_escape_icons:.1} \
              assets_json_escape={t_escape_assets:.1} \
-             ref_base={t_ref_base:.1} ref_icons={t_ref_icons:.1}",
+             ref_base={t_ref_base:.1} ref_icons={t_ref_icons:.1} \
+             ref_icons_wall={t_ref_wall:.1} warm_icons_wall={t_wall_warm:.1} \
+             wrap_origin_script={t_wrap:.1} wrap_origin_script_base={t_wrap_base:.1}",
             probe.len()
         );
 
