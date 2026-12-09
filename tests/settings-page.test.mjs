@@ -861,3 +861,41 @@ test('生效通道：有控件的键必须登记且不是仅持久化', () => {
     assert.notEqual(page.KEY_CHANNELS[key], 'persisted', `${key} 有控件却是仅持久化`);
   }
 });
+
+// ---------- F-A：每列图标数跟随布局模式 ----------
+
+test('F-A：每列图标数只对固定模式有意义（纯规则）', () => {
+  const adaptive = { mods: { desktopIconLayoutEnabled: true, desktopIconLayoutMode: 'adaptive' } };
+  const fixed = { mods: { desktopIconLayoutEnabled: true, desktopIconLayoutMode: 'fixed' } };
+  const off = { mods: { desktopIconLayoutEnabled: false, desktopIconLayoutMode: 'fixed' } };
+  assert.equal(page.derivedControlReason('mods.desktopIconPerColumn', adaptive), '仅固定模式生效');
+  assert.equal(page.derivedControlReason('mods.desktopIconPerColumn', fixed), '');
+  assert.equal(page.derivedControlReason('mods.desktopIconPerColumn', off), '桌面图标布局已关闭，仅固定模式生效');
+  assert.equal(page.derivedControlReason('mods.titlebarStyle', adaptive), '', '别的键不受影响');
+});
+
+test('F-A：自适应模式禁用、切到固定模式立即可用（内容不清空）', () => {
+  const input = fakeEl({ 'data-patch': 'mods.desktopIconPerColumn', 'data-kind': 'number' });
+  const dom = fakeControlDom([input], fakeEl());
+  page.state.configError = false;
+  page.state.siteOrigin = null;
+  page.state.config = { mods: { desktopIconLayoutEnabled: true, desktopIconLayoutMode: 'adaptive' } };
+  page.applyControlStates(dom);
+  assert.equal(input.disabled, true, '自适应模式下必须禁用');
+  assert.equal(input.getAttribute('aria-disabled'), 'true');
+  assert.equal(input.title, '仅固定模式生效');
+  page.state.config = { mods: { desktopIconLayoutEnabled: true, desktopIconLayoutMode: 'fixed' } };
+  page.applyControlStates(dom);
+  assert.equal(input.disabled, false, '切到固定模式后立即可用');
+  assert.equal(input.getAttribute('aria-disabled'), null);
+  assert.equal(input.title, '', '原因提示要跟着消失');
+  page.state.config = { mods: { desktopIconLayoutEnabled: false, desktopIconLayoutMode: 'fixed' } };
+  page.applyControlStates(dom);
+  assert.equal(input.disabled, true, '布局总开关关掉时同样禁用');
+});
+
+test('F-A：说明文案写清「仅固定模式生效」且不静态写死 disabled', () => {
+  assert.ok(HTML.includes('仅「固定」布局模式生效'), '行内说明必须写清可见条件');
+  assert.ok(!/data-patch="mods\.desktopIconPerColumn"[^>]*\sdisabled/.test(HTML), '禁用态必须由 JS 推导，不能写死在 HTML');
+  assert.ok(HTML.includes('id="settingsSearch"'), '页面结构未变');
+});

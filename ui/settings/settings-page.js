@@ -292,6 +292,14 @@ export const CONFIG_DISABLED_REASON = '配置读取失败，修改已禁用（�
  * 不会被「配置读到了就把 disabled 全开」那种恢复路径抹掉。
  */
 export function derivedControlReason(path, config) {
+  const key = String(path || '');
+  const mods = (config && config.mods) || {};
+  // F-A：每列图标数只对「固定」布局模式有意义。开关关掉时也一并禁用，
+  // 原因是 `desktopIconLayoutEnabled=false` 时上游根本不走网格布局那套。
+  if (key === 'mods.desktopIconPerColumn') {
+    if (mods.desktopIconLayoutEnabled === false) return '桌面图标布局已关闭，仅固定模式生效';
+    if (mods.desktopIconLayoutMode !== 'fixed') return '仅固定模式生效';
+  }
   return '';
 }
 
