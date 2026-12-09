@@ -163,6 +163,26 @@
           </div>
           <div class="row-control"><button class="switch" role="switch" aria-checked="false" id="siteToggle" data-kind="site-toggle" aria-label="为当前站点注入"></button></div>
         </div>
+        <div class="row row-stack">
+          <div class="row-main">
+            <div class="row-title">站点白名单</div>
+            <div class="row-desc">除「桌面地址 / 官网入口」外，额外允许注入的站点（按 origin 精确匹配）。改动会重建主窗口。</div>
+            <div id="originsList" class="items-list origins-list" aria-label="站点白名单"></div>
+            <div class="origins-form">
+              <input class="input text" id="originInput" type="text" spellcheck="false" placeholder="https://nas.local:5666" aria-label="要放行的站点地址">
+              <button class="btn" id="originAdd" type="button">添加</button>
+              <button class="btn" id="originsClear" type="button">清空额外放行</button>
+            </div>
+            <p class="row-hint origin-error" id="originError" role="alert" hidden></p>
+            <div class="origins-pending" id="originsPending" hidden>
+              <p class="row-hint origins-warning" id="originsPendingText">保存后会重建主窗口，当前所有标签页会关闭。</p>
+              <div class="origins-pending-actions">
+                <button class="btn" id="originsCancel" type="button">取消</button>
+                <button class="btn primary" id="originsSave" type="button">保存并重建主窗口</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="card">
         <div class="row">

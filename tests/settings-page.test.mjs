@@ -506,3 +506,124 @@ test('自签证书引导：公网地址不切分页、不显示提示', async ()
   assert.ok(CSS.includes('.row.needs-cert'), '高亮必须有样式，否则用户看不到');
   assert.ok(CSS.includes('.row-hint'), '行内提示必须有样式');
 });
+
+// ---------- 站点白名单（mods.enabledOrigins，契约 2026-12-09） ----------
+
+/** 只满足「渲染函数静默返回」的最小 doc：所有节点都不存在。 */
+const NULL_DOC = { getElementById: () => null };
+
+test('白名单：非法输入拒绝、合法输入归一成 origin', () => {
+  // 带路径/查询/大小写/默认端口 → 接受并归一（与宿主 origin() 同语义）
+  assert.deepEqual(page.normalizeOriginInput(' https://NAS.LOCAL:5666/app?x=1#y '),
+    { ok: true, origin: 'https://nas.local:5666' });
+  assert.deepEqual(page.normalizeOriginInput('https://host:443/'), { ok: true, origin: 'https://host' });
+  // 非 http(s) / 解析失败 / 空串 → 拒绝（宿主存得进去但永不命中，必须前端拦）
+  for (const bad of ['javascript:alert(1)', 'file:///C:/x', 'data:text/html,x', 'not a url', '', '   ']) {
+    assert.deepEqual(page.normalizeOriginInput(bad), { ok: false, reason: 'not-http-origin' }, `必须拒绝：${bad}`);
+  }
+  // userinfo：会生效但会把凭据明文写进 config.json，唯一"会生效却有害"的输入
+  assert.deepEqual(page.normalizeOriginInput('https://u:p@host/'), { ok: false, reason: 'has-userinfo' });
+  assert.deepEqual(page.normalizeOriginInput('https://@host'), { ok: false, reason: 'has-userinfo' });
+  // 大小写去重 / 去空 / 保序；删除大小写不敏感且保留其他项
+  assert.deepEqual(page.dedupeOrigins(['HTTPS://A', 'https://a', ' ', null, 'https://b']), ['https://a', 'https://b']);
+  assert.deepEqual(page.removeOrigin(['https://a', 'https://b'], 'HTTPS://A'), ['https://b']);
+});
+
+test('白名单：强制放行两项渲染但不可删，nasUrl origin 不重复出现在可删项', () => {
+  const cfg = {
+    shell: { nasUrl: 'https://nas.local:5666/', homeUrl: 'https://fnos.net/' },
+    mods: { enabledOrigins: ['https://nas.local:5666', 'https://app.example.com'] },
+  };
+  const rows = page.originRows(cfg, 'https://app.example.com', null);
+  const forced = rows.filter((r) => r.forced);
+  assert.deepEqual(forced.map((r) => r.origin), ['https://nas.local:5666', 'https://fnos.net'],
+    '桌面地址 + 官网入口两项都必须渲染');
+  assert.deepEqual(forced.map((r) => r.label), ['桌面地址', '官网入口']);
+  assert.ok(forced.every((r) => r.removable === false), '强制放行不得给「移除」');
+  assert.deepEqual(rows.filter((r) => r.removable).map((r) => r.origin), ['https://app.example.com'],
+    '宿主并入的 nasUrl origin 不得再出现一条可删项');
+  assert.equal(rows.find((r) => r.origin === 'https://app.example.com').active, true, '当前站点要标记');
+  // nasUrl 与 homeUrl 相同时只出一行
+  assert.deepEqual(
+    page.forcedOriginRows({ shell: { nasUrl: 'https://fnos.net', homeUrl: 'https://fnos.net/' } }).map((r) => r.origin),
+    ['https://fnos.net']
+  );
+  // 页面节点与空态文案
+  assert.ok(HTML.includes('id="originsList"'), '白名单列表节点必须存在');
+  assert.ok(PAGE.includes('除桌面地址外没有额外放行的站点'), '没有可删项时要有空态说明');
+});
+
+test('白名单：增/删/清空都发完整数组（整体替换），删除后 adopt 的列表不含该 origin', async () => {
+  const calls = [];
+  const reloads = [];
+  let config = {
+    shell: { nasUrl: 'https://nas.local:5666/', homeUrl: 'https://fnos.net/' },
+    mods: { enabledOrigins: ['https://a.example', 'https://b.example', 'https://nas.local:5666'] },
+    local: {},
+    meta: {},
+  };
+  const apiSpy = {
+    setConfig: async (patch) => {
+      calls.push(patch);
+      config = { ...config, mods: { ...config.mods, enabledOrigins: patch.mods.enabledOrigins } };
+      return { config, needsReload: true };
+    },
+    reloadMain: async () => { reloads.push(true); },
+  };
+  const deps = { api: apiSpy, notice: () => {}, doc: NULL_DOC };
+  page.state.config = config;
+  page.state.siteOrigin = 'https://a.example';
+  // 删除当前 origin：filter 后整数组写回 —— 不是单条，也不是 null（null 会删掉整个键）
+  const next = page.removeOrigin(page.originsBase(config, null), 'https://a.example');
+  assert.deepEqual(next, ['https://b.example', 'https://nas.local:5666']);
+  assert.equal(await page.commitOrigins(next, deps), true);
+  assert.deepEqual(calls, [{ mods: { enabledOrigins: ['https://b.example', 'https://nas.local:5666'] } }],
+    'set_config 必须收到完整数组');
+  assert.equal(reloads.length, 1, '白名单变更必然 needsReload → 重建一次');
+  assert.ok(!page.state.config.mods.enabledOrigins.includes('https://a.example'), '删除后列表不得再有该 origin');
+  // 清空：收到 []；宿主并入的 nasUrl origin 仍按强制放行显示
+  await page.commitOrigins([], deps);
+  assert.deepEqual(calls[1], { mods: { enabledOrigins: [] } }, '清空必须发空数组');
+  assert.ok(page.originRows(page.state.config, null, null).some((r) => r.forced && r.origin === 'https://nas.local:5666'),
+    '清空后 nasUrl 的 origin 仍要如实显示为强制放行');
+  page.state.siteOrigin = null;
+});
+
+test('白名单：改动先落草稿并显示重建警告，取消时零 IPC', async () => {
+  const calls = [];
+  const apiSpy = { setConfig: async (p) => { calls.push(p); return {}; }, reloadMain: async () => {} };
+  page.state.config = {
+    shell: { nasUrl: '', homeUrl: 'https://fnos.net/' },
+    mods: { enabledOrigins: ['https://a.example'] },
+    local: {},
+    meta: {},
+  };
+  const deps = { api: apiSpy, doc: NULL_DOC };
+  page.setOriginsDraft(['https://a.example', 'https://b.example'], deps);
+  assert.deepEqual(page.state.originsDraft, ['https://a.example', 'https://b.example'], '必须先落草稿');
+  assert.equal(calls.length, 0, '落草稿不得写盘');
+  page.cancelOriginsChange(deps);
+  assert.equal(page.state.originsDraft, null, '取消必须丢掉草稿');
+  assert.equal(calls.length, 0, '取消不得调用 set_config');
+  // 确认条：文案与两个按钮必须在真实 HTML 里，且随草稿出现/消失
+  assert.ok(HTML.includes('id="originsPending"'), '重建警告节点必须存在');
+  assert.ok(HTML.includes('id="originsCancel"') && HTML.includes('id="originsSave"'), '必须能给「取消」');
+  assert.ok(HTML.includes('保存后会重建主窗口，当前所有标签页会关闭'), '重建代价必须写进提示');
+  assert.ok(PAGE.includes('pending.hidden = draft == null'), '确认条必须随草稿出现/消失');
+  // 删除当前正在访问的站点时，确认条要讲清后果
+  const cfg = { shell: { nasUrl: '', homeUrl: 'https://fnos.net/' }, mods: { enabledOrigins: ['https://a.example', 'https://b.example'] } };
+  const text = page.originsPendingText(cfg, 'https://a.example', ['https://b.example']);
+  assert.ok(text.startsWith(page.ORIGINS_RELOAD_WARNING));
+  assert.ok(text.includes('不再注入') && text.includes('回到桌面地址'), '必须说明该站不再注入、重建后回桌面');
+  assert.equal(page.originsPendingText(cfg, 'https://a.example', ['https://a.example']), page.ORIGINS_RELOAD_WARNING,
+    '没删当前站点时不加那句后果');
+});
+
+test('白名单：两套入口共用 commitOrigins，不再各写一套写盘逻辑', () => {
+  assert.ok(PAGE.includes('export async function commitOrigins'), '唯一写入口必须存在');
+  assert.ok(PAGE.includes('setConfig({ mods: { enabledOrigins: deduped } })'), '整数组写在这里');
+  assert.ok(PAGE.includes('await commitOrigins(state.originsDraft)'), '列表的「保存」必须走 commitOrigins');
+  assert.ok(PAGE.includes('setOriginsDraft(toggleOrigin('), '开关只落草稿，不自己写盘');
+  assert.ok(!PAGE.includes('commitPatch({ mods: { enabledOrigins'), '旧 toggle 直写路径必须删除');
+  assert.ok(PAGE.includes('adoptConfig(res.config)'), '写完必须采纳宿主返回值（去重/小写/并入 nasUrl）');
+});
