@@ -435,3 +435,14 @@ test('纪律：不碰页面内容、高度 32 跨语言一致、授权面精确'
   assert.ok(!cap.permissions.some((p) => p.includes('get-config') || p.includes('open-url')),
     '标签页栏不得得到任何应用命令授权');
 });
+
+test('titlebar.css：色值只在 :root 变量里（与 settings.css 同一纪律）', () => {
+  const root = TB_CSS.match(/:root\s*\{([\s\S]*?)\n\}/);
+  assert.ok(root, ':root 变量块必须存在');
+  const outside = TB_CSS.replace(root[0], '');
+  assert.ok(!/#[0-9a-f]{3,8}\b/i.test(outside), '色值不得写死在 :root 之外');
+  assert.ok(!/rgba?\(/.test(outside), 'rgba() 不得写死在 :root 之外');
+  assert.ok(outside.includes('var(--on-strong)'), '关闭钮悬停白字要走 --on-strong');
+  assert.ok(outside.includes('var(--badge-bg)'), '更新徽标底色要走 token');
+  assert.ok(outside.includes('var(--toast-ok-bg)'), '成功提示底色要走 token');
+});

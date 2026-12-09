@@ -16,6 +16,19 @@
   --fg: #e8e8ea;
   --dim: #8b9096;
   --close-hover: #e81123;
+  /* 与 settings.css 同名的通用色 */
+  --on-strong: #ffffff;
+  /* 标题栏专用：更新徽标 / 标题栏短提示 */
+  --badge-border: #3e6ad6;
+  --badge-bg: #20346b;
+  --badge-fg: #cfe0ff;
+  --badge-bg-hover: #2a478c;
+  --toast-error-bg: #3a1f22;
+  --toast-error-border: #6b3036;
+  --toast-error-fg: #ffd7d5;
+  --toast-ok-bg: #1c3326;
+  --toast-ok-border: #2f6b45;
+  --toast-ok-fg: #d6f5e2;
 }
 * { box-sizing: border-box; user-select: none; }
 html, body { height: 100%; }
@@ -78,7 +91,7 @@ body {
 }
 .tab:hover .tab-close,
 .tab:focus-within .tab-close { visibility: visible; }
-.tab .tab-close:hover { background: var(--close-hover); color: #fff; }
+.tab .tab-close:hover { background: var(--close-hover); color: var(--on-strong); }
 /* 加载转圈：常驻节点，只有 .tab.loading 时显示；不会替换标签节点（点击不被打断）。 */
 .tab-spinner {
   display: none; flex: 0 0 auto;
@@ -120,7 +133,7 @@ body {
   display: flex; align-items: center; justify-content: center;
 }
 .controls .win-btn:hover { background: color-mix(in srgb, var(--fg) 12%, transparent); }
-.controls .win-btn.close:hover { background: var(--close-hover); color: #fff; }
+.controls .win-btn.close:hover { background: var(--close-hover); color: var(--on-strong); }
 /* 全屏下最小化/最大化禁用（任务栏已隐藏；最大化会把窗口退出全屏） */
 .controls .win-btn:disabled { opacity: .4; cursor: default; }
 .controls .win-btn:disabled:hover { background: transparent; }
@@ -143,12 +156,12 @@ body {
 /* 「有新版本」徽标（托盘 tooltip 之外的常驻提示；点击打开设置 → 更新） */
 .update-badge {
   flex: none; height: 20px; margin: 0 8px 0 0; padding: 0 9px;
-  border: 1px solid #3e6ad6; border-radius: 10px;
-  background: #20346b; color: #cfe0ff;
+  border: 1px solid var(--badge-border); border-radius: 10px;
+  background: var(--badge-bg); color: var(--badge-fg);
   font: 11px/18px "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   cursor: pointer;
 }
-.update-badge:hover { background: #2a478c; }
+.update-badge:hover { background: var(--badge-bg-hover); }
 .update-badge[hidden] { display: none; }
 
 /* ---------- 标题栏短提示 ----------
@@ -158,10 +171,10 @@ body {
   left: 50%; top: 5px; transform: translateX(-50%);
   max-width: min(70vw, 560px); height: 22px;
   padding: 0 10px; border-radius: 6px;
-  background: #3a1f22; border: 1px solid #6b3036; color: #ffd7d5;
+  background: var(--toast-error-bg); border: 1px solid var(--toast-error-border); color: var(--toast-error-fg);
   font: 11px/20px "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   pointer-events: none;
 }
-.tab-toast.ok { background: #1c3326; border-color: #2f6b45; color: #d6f5e2; }
+.tab-toast.ok { background: var(--toast-ok-bg); border-color: var(--toast-ok-border); color: var(--toast-ok-fg); }
 .tab-toast[hidden] { display: none; }
