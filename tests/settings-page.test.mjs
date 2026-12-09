@@ -314,3 +314,117 @@ test('壁纸大小预检使用宿主下发的 meta，不在设置页复制数值
   const CONTRACT = read('./contract.test.mjs');
   assert.ok(CONTRACT.includes('壁纸大小上限只有一个来源'), '契约锁必须仍在');
 });
+
+// ---------- 首次引导：自签证书分支（局域网直连用户「填完地址进不去就弃用」的失败点） ----------
+
+/** 只实现提示路径用到的最小 DOM：getElementById + classList + hidden/textContent。 */
+function fakeDoc(ids, hiddenIds = []) {
+  const els = {};
+  for (const id of ids) {
+    const classes = new Set();
+    els[id] = {
+      id,
+      hidden: hiddenIds.includes(id),
+      textContent: '',
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        contains: (c) => classes.has(c),
+        toggle: (c, on) => { if (on) classes.add(c); else classes.delete(c); },
+      },
+    };
+  }
+  return { ids: els, getElementById: (id) => els[id] || null };
+}
+
+test('自签证书引导：私网 / 本机 host 六个样例判 true', () => {
+  for (const host of ['192.168.1.10', '10.0.0.5', '172.16.0.1', '172.31.255.254', '127.0.0.1', 'nas.local']) {
+    assert.equal(page.isPrivateHost(host), true, `必须判为私网：${host}`);
+  }
+  // 无点主机名（局域网机器名 / localhost）与大小写、末尾点
+  for (const host of ['nas', 'localhost', 'NAS.LOCAL', '192.168.1.10.']) {
+    assert.equal(page.isPrivateHost(host), true, `必须判为私网：${host}`);
+  }
+});
+
+test('自签证书引导：四个公网样例判 false（不打扰）', () => {
+  for (const host of ['fnos.net', '8.8.8.8', 'nas.example.com', 'github.com']) {
+    assert.equal(page.isPrivateHost(host), false, `不得判为私网：${host}`);
+  }
+  // 边界：172.32 / 11.x / 192.169 都不在私网段；非法 IPv4 形状按域名处理
+  for (const host of ['172.32.0.1', '11.0.0.1', '192.169.1.1', '999.1.1.1', '']) {
+    assert.equal(page.isPrivateHost(host), false, `不得判为私网：${host}`);
+  }
+});
+
+test('自签证书引导：私网地址或端口 5666 命中，公网默认端口不命中', () => {
+  for (const url of [
+    'https://192.168.1.10:5666/',
+    'https://192.168.1.10/',
+    'https://nas.local:8000/webui',
+    'https://nas:5000/',
+    'https://127.0.0.1:5666/',
+  ]) {
+    assert.equal(page.needsSelfSignedHint(url), true, `必须提示：${url}`);
+  }
+  assert.equal(page.needsSelfSignedHint('https://nas.example.com:5666/'), true, '端口 5666 单独命中');
+  for (const url of ['https://fnos.net/', 'https://8.8.8.8/', 'https://nas.example.com/', 'https://github.com/']) {
+    assert.equal(page.needsSelfSignedHint(url), false, `不得提示：${url}`);
+  }
+  for (const bad of ['', 'not a url', 'ftp://192.168.1.10/', 'javascript:alert(1)']) {
+    assert.equal(page.needsSelfSignedHint(bad), false, `非法地址不得提示：${bad}`);
+  }
+});
+
+test('自签证书引导：显示提示 = 切「通用」+ 高亮该行，且绝不替用户改 ignoreCertificateErrors', async () => {
+  const patches = [];
+  const sections = [];
+  const doc = fakeDoc(['welcome', 'certRow', 'certHint'], ['welcome', 'certHint']);
+  const out = await page.finishWelcomeSave('https://192.168.1.10:5666/', { needsReload: false }, {
+    doc,
+    selectSection: (id) => { sections.push(id); },
+    notice: () => {},
+    api: {
+      setConfig: async (patch) => { patches.push(patch); return {}; },
+      setLocalStore: async () => ({ onboardingDone: 'true' }),
+      reloadMain: async () => {},
+    },
+  });
+  assert.equal(out.hintShown, true, '私网地址必须给提示');
+  assert.deepEqual(sections, ['general'], '必须切到「通用」分页');
+  assert.equal(doc.ids.certHint.textContent, page.CERT_HINT_TEXT);
+  assert.equal(doc.ids.certHint.hidden, false, '行内提示必须显示');
+  assert.ok(doc.ids.certRow.classList.contains('needs-cert'), '证书行必须高亮');
+  assert.equal(doc.ids.welcome.hidden, true, '欢迎层必须收掉');
+  // 行为锁：提示路径一次 set_config 都不许有，更不许改证书开关
+  assert.equal(patches.length, 0, '显示提示时不得写任何配置');
+  assert.ok(!patches.some((p) => JSON.stringify(p).includes('ignoreCertificateErrors')),
+    '不得替用户打开「忽略 HTTPS 证书错误」');
+  // 静态锁：整页不允许出现「把证书开关写成 true」的对象字面量（只能用户点击写入）
+  assert.ok(!/ignoreCertificateErrors\s*:\s*true/.test(PAGE), '证书开关只能由用户点击写入');
+});
+
+test('自签证书引导：公网地址不切分页、不显示提示', async () => {
+  const sections = [];
+  const doc = fakeDoc(['welcome', 'certRow', 'certHint'], ['welcome', 'certHint']);
+  const out = await page.finishWelcomeSave('https://fnos.net/', { needsReload: false }, {
+    doc,
+    selectSection: (id) => { sections.push(id); },
+    notice: () => {},
+    api: {
+      setConfig: async () => ({}),
+      setLocalStore: async () => ({}),
+      reloadMain: async () => {},
+    },
+  });
+  assert.equal(out.hintShown, false);
+  assert.deepEqual(sections, [], '公网地址不得切分页');
+  assert.equal(doc.ids.certHint.hidden, true);
+  assert.ok(!doc.ids.certRow.classList.contains('needs-cert'), '公网地址不得高亮证书行');
+  // 节点必须在真实 HTML 里，否则提示路径静默失效
+  assert.ok(HTML.includes('id="certRow"'), '证书行必须有 id（提示要定位它）');
+  assert.ok(HTML.includes('id="certHint"'), '证书行必须有行内提示节点');
+  const CSS = read('../ui/settings/settings.css');
+  assert.ok(CSS.includes('.row.needs-cert'), '高亮必须有样式，否则用户看不到');
+  assert.ok(CSS.includes('.row-hint'), '行内提示必须有样式');
+});
