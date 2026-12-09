@@ -14,6 +14,8 @@ mod logfile;
 mod paths;
 mod report;
 mod tray;
+/// 启动失败的**用户可见**提示（原生 MessageBox）：release 无控制台，闪退要有话说。
+mod ui_error;
 mod updater;
 
 // `Manager` 提供 `get_window`（单实例回调）与 `app_handle`（关闭回调）；
@@ -97,7 +99,18 @@ fn main() {
             let url = commands::resolve_main_url(&cfg, None);
             // 建窗细节（几何、注入载荷、标题跟随页面、加载日志）与重建路径共用一份定义。
             // 登录自启时 `start_visible=false`：页面照常加载，托盘常驻，不弹窗。
-            commands::build_main_window(app.handle(), url, &cfg, !start_minimized)?;
+            //
+            // 建窗失败**不再用 `?` 直接抛给 tauri**：`Failed to setup app: 拒绝访问 (os error 5)`
+            // 在 release 下就是「双击没反应」。这里改成「写日志 → 弹原生提示 → 以退出码 3 退出」，
+            // 用户至少知道发生了什么、该怎么做（`ui_error::classify_startup_error` 是纯函数，有单测）。
+            if let Err(e) = commands::build_main_window(app.handle(), url, &cfg, !start_minimized) {
+                let failure =
+                    ui_error::classify_startup_error("创建主窗口（WebView2 初始化）", &e.to_string());
+                logfile::flog!("{}", failure.log_line);
+                ui_error::show_failure(&failure);
+                // 不吞错：日志里有明确一行 + 退出码 3 与 panic(101)/正常(0) 区分开。
+                std::process::exit(failure.exit_code);
+            }
 
             tray::install(app.handle())?;
             // 全局快捷键（启动级设置；注册失败只落日志）。
