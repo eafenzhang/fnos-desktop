@@ -233,6 +233,13 @@ pub struct AppState {
     /// 失效判据是 [`injector::script_fingerprint`]：只覆盖真正进脚本的配置项。
     /// 缓存**不跨进程**、也不落盘（脚本正文随 `Config` 内存态同寿命）。
     pub init_script: Mutex<Option<(String, String)>>,
+    /// `wrap_origin_script` 结果的缓存（性能轮半程版）：`(缓存键, 已包闸门的脚本)`。
+    ///
+    /// 命中路径只 `clone` 一次，不再把 0.5–1.6 MB 的脚本重新 `format!` 一遍
+    /// （release 实测 wrap 成本：开图标 675–803 µs、默认档 171 µs）。
+    /// 键必须同时包含**指纹**与**排序后的 origins**：origins 不在脚本指纹里
+    /// （`homeUrl`/`nasUrl` 是宿主私有键），漏了就会拿到旧的闸门集合 → 页面静默不注入。
+    pub init_script_wrapped: Mutex<Option<(String, String)>>,
     /// 快捷键命令的上次执行时刻（Unix 毫秒；`0` = 还没执行过）。
     ///
     /// 见 [`KEY_COOLDOWN_MS`]：页面（任何页面）都写得动 `document.title`，这条通道必须假设
@@ -873,8 +880,63 @@ pub fn init_script_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) -> Strin
     script
 }
 
-/// 建主窗口：**首次启动与重建共用同一份定义**（地址、几何、注入载荷、标题跟随页面、加载日志）。
+/// wrapped 脚本的缓存键：脚本指纹 + **排序去重后**的 origins。
 ///
+/// origins 的排列不影响 `wrap_origin_script` 的输出（只是进一个数组），所以先排序，
+/// 避免「集合没变、顺序变了」这种白重算。**必须带 origins**：它不在脚本指纹里
+/// （`homeUrl`/`nasUrl` 是宿主私有键，指纹故意不算），漏了就会拿到旧的闸门集合。
+fn wrap_cache_key(fingerprint: &str, origins: &[String]) -> String {
+    let mut sorted: Vec<&str> = origins.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    format!("{fingerprint}|{}", sorted.join(","))
+}
+
+/// 半程版缓存：只缓存 wrap 的结果、返回类型仍是 `String`（命中时 clone 一次）。
+///
+/// 抽成**不碰 `AppHandle`** 的函数，单测可以直接量收益、验字节等价。
+fn wrap_cached(
+    slot: &Mutex<Option<(String, String)>>,
+    fingerprint: &str,
+    origins: &[String],
+    script: &str,
+) -> String {
+    let key = wrap_cache_key(fingerprint, origins);
+    {
+        let guard = slot.lock().unwrap();
+        if let Some((cached_key, wrapped)) = guard.as_ref() {
+            if *cached_key == key {
+                return wrapped.clone();
+            }
+        }
+    }
+    // 锁外计算（wrap 要拷贝整段脚本），再写回。
+    let wrapped = injector::wrap_origin_script(origins, script);
+    *slot.lock().unwrap() = Some((key, wrapped.clone()));
+    wrapped
+}
+
+/// 建窗 / 开标签页用的「已过闸门」脚本（带缓存）。输出与
+/// `wrap_origin_script(shell_origins(cfg), init_script_cached(app, cfg))` 逐字节相同。
+pub fn init_script_wrapped_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) -> String {
+    let fingerprint = injector::script_fingerprint(cfg);
+    let origins = shell_origins(cfg);
+    let key = wrap_cache_key(&fingerprint, &origins);
+    {
+        let state = app.state::<AppState>();
+        let guard = state.init_script_wrapped.lock().unwrap();
+        if let Some((cached_key, wrapped)) = guard.as_ref() {
+            if *cached_key == key {
+                return wrapped.clone();
+            }
+        }
+    }
+    let script = init_script_cached(app, cfg);
+    let state = app.state::<AppState>();
+    wrap_cached(&state.init_script_wrapped, &fingerprint, &origins, &script)
+}
+
+/// 建主窗口：**首次启动与重建共用同一份定义**（地址、几何、注入载荷、标题跟随页面、加载日志）。
 /// gap (a)：`inject_enabled=false` 时 `build_init_script` 返回空串，此时**不注册**空脚本
 /// ——「关掉注入」在 WebView2 里不留任何已注册脚本，这是「取消勾选能真正停掉注入」的前提。
 ///
@@ -975,10 +1037,7 @@ fn build_main_window_with<R: Runtime>(
     // [`tab_webview_callbacks`]）。`main` 这个 label 同时是注入页的 IPC 身份：
     // `capabilities/default.json` 之外它没有任何授权，远程页面的显式拒绝在
     // `capabilities/remote-deny.json`。
-    let script = injector::wrap_origin_script(
-        &shell_origins(cfg),
-        &init_script_cached(app, cfg),
-    );
+    let script = init_script_wrapped_cached(app, cfg);
     let mut main_webview = tab_webview_builder(MAIN_WINDOW, url.clone(), app, Some(generation));
     if !script.is_empty() {
         // gap (a)：`inject_enabled=false` 时 `build_init_script` 返回空串，此时**不注册**
@@ -2204,8 +2263,7 @@ fn is_control_origin_trusted<R: Runtime>(app: &AppHandle<R>, webview: &Webview<R
 fn init_script_for_tab<R: Runtime>(app: &AppHandle<R>, cfg: &Config, url: &tauri::Url) -> String {
     let desktop = resolve_main_url(cfg, None);
     if same_origin(&desktop, url) && is_desktop_or_auth_page(&desktop, url) {
-        let script = init_script_cached(app, cfg);
-        injector::wrap_origin_script(&shell_origins(cfg), &script)
+        init_script_wrapped_cached(app, cfg)
     } else {
         injector::build_core_script()
     }
@@ -5328,6 +5386,7 @@ pub fn save_and_install_state<R: Runtime>(
         popup_recent: Mutex::new(Vec::new()),
         open_tabs: Mutex::new(std::collections::HashMap::new()),
         init_script: Mutex::new(None),
+        init_script_wrapped: Mutex::new(None),
         last_key_at: AtomicU64::new(0),
         last_maximized: AtomicU8::new(0),
         last_title_log: AtomicU64::new(0),
@@ -7444,12 +7503,14 @@ mod tests {
             body.contains("init_script_for_tab(app, &cfg, &url)"),
             "标签页必须按 origin 选择注入档位（第三方标签不得拿完整 mods/dock/windowpos 载荷）"
         );
-        // 分档函数本身：同源 → 缓存过的完整脚本；第三方 → 只含 keys 的核心脚本
+        // 分档函数本身：同源 → 缓存过的完整脚本（含 origin 闸门的包装）；第三方 → 只含 keys 的核心脚本
         let tier = source_fn(src, "fn init_script_for_tab");
         assert!(tier.contains("is_desktop_or_auth_page"));
         assert!(tier.contains("same_origin(&desktop, url)"));
-        assert!(tier.contains("init_script_cached(app, cfg)"));
-        assert!(tier.contains("wrap_origin_script"));
+        assert!(
+            tier.contains("init_script_wrapped_cached(app, cfg)"),
+            "同源标签必须走「完整脚本 + origin 闸门」那条（现由 wrapped 缓存统一提供）"
+        );
         assert!(tier.contains("injector::build_core_script()"));
         assert!(
             body.contains("activate_tab(app, &label)"),
@@ -7765,5 +7826,82 @@ mod tests {
         // 没有起点时走的是另一条固定文案：必须写「未完成」，不能出现编造的毫秒数
         assert!(STARTUP_TIMING_NO_START.contains("未完成"));
         assert!(!STARTUP_TIMING_NO_START.contains(" ms"));
+    }
+
+    /// n 次取中位数（微秒）。
+    fn median_micros_cmd(n: usize, mut f: impl FnMut() -> usize) -> f64 {
+        std::hint::black_box(f());
+        let mut samples: Vec<f64> = (0..n)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                std::hint::black_box(f());
+                t.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        samples.sort_by(|a, b| a.partial_cmp(b).expect("耗时不会出现 NaN"));
+        samples[samples.len() / 2]
+    }
+
+    /// 半程版 wrap 缓存：字节等价 + 键语义 + 命中路径收益（数字用 `--nocapture` 看）。
+    ///
+    /// 断言部分锁**不变式**（Byte equality），耗时只打印不设阈值——CI 机器的抖动
+    /// 不该决定测试红绿。
+    #[test]
+    fn wrapped_script_cache_is_byte_identical_and_cheaper() {
+        let mut icons_cfg = Config::default();
+        icons_cfg.mods.launchpad_icon_scale_enabled = true;
+        let default_cfg = Config::default();
+
+        for (name, cfg) in [("default", &default_cfg), ("icons", &icons_cfg)] {
+            let script = crate::injector::build_init_script_with(cfg, None);
+            let origins = shell_origins(cfg);
+            let fp = crate::injector::script_fingerprint(cfg);
+            let slot = std::sync::Mutex::new(None);
+
+            let first = wrap_cached(&slot, &fp, &origins, &script);
+            assert_eq!(
+                first,
+                crate::injector::wrap_origin_script(&origins, &script),
+                "{name}: 缓存值必须与直接 wrap 逐字节相同"
+            );
+            let second = wrap_cached(&slot, &fp, &origins, &script);
+            assert_eq!(first, second, "{name}: 命中路径必须返回同一份字节");
+
+            // origins 变了 → 键必须变、必须重算（否则用户拿到旧闸门集合）
+            let mut other = origins.clone();
+            other.push("https://app.example.com".into());
+            let third = wrap_cached(&slot, &fp, &other, &script);
+            assert_eq!(
+                third,
+                crate::injector::wrap_origin_script(&other, &script),
+                "{name}: origins 变了必须重算"
+            );
+            assert_ne!(first, third, "{name}: 多放行一个 origin，闸门脚本必须不同");
+
+            // 顺序无关：同一个集合换个顺序不该让缓存失效
+            let mut shuffled = origins.clone();
+            shuffled.reverse();
+            assert_eq!(
+                wrap_cache_key(&fp, &origins),
+                wrap_cache_key(&fp, &shuffled),
+                "{name}: origin 顺序不影响缓存键"
+            );
+
+            // 复位到原始键后量收益：现状 = clone + wrap，半程版 = clone
+            let _ = wrap_cached(&slot, &fp, &origins, &script);
+            let n = 30;
+            let before = median_micros_cmd(n, || {
+                let raw = script.clone();
+                crate::injector::wrap_origin_script(&origins, &raw).len()
+            });
+            let after =
+                median_micros_cmd(n, || wrap_cached(&slot, &fp, &origins, &script).len());
+            println!(
+                "PERF wrap_cache[{name}] bytes={} before_us={before:.1} after_us={after:.1} \
+                 saved_us={:.1}",
+                script.len(),
+                before - after
+            );
+        }
     }
 }
