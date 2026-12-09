@@ -402,6 +402,30 @@ mark.hit {
 ::-webkit-scrollbar-thumb:hover { background: var(--muted); background-clip: padding-box; }
 ::-webkit-scrollbar-corner { background: transparent; }
 
+/* ---------------- 站点白名单 ----------------
+ * 三块分明：可删项（白名单）／强制放行（桌面地址、官网入口，无移除按钮）／空态说明。
+ * 空态直接复用 #11 的 `.items-empty`（不另造一套）；改动前先落草稿并显示重建警告。 */
+.origin-item {
+  display: flex; align-items: center; gap: var(--s3);
+  padding: var(--s2) var(--s4);
+  border-top: 1px solid var(--row-border);
+}
+.origin-item:first-child { border-top: 0; }
+.origin-main { flex: 1; min-width: 0; }
+.origin-url { font-size: var(--fs-sm); color: var(--text); word-break: break-all; user-select: text; }
+.origin-item.active .origin-url { color: var(--accent-text); }
+.origin-tag { font-size: var(--fs-xs); color: var(--faint); margin-top: 1px; }
+.origins-form { display: flex; align-items: center; gap: var(--s2); margin-top: var(--s3); flex-wrap: wrap; }
+.origins-form .input.text { width: 300px; }
+p.row-hint.origin-error { margin: var(--s1) 0 0; font-size: var(--fs-sm); color: var(--danger-text); }
+.origins-pending {
+  margin-top: var(--s3); padding: var(--s3);
+  border: 1px solid var(--line); border-left: 3px solid var(--accent);
+  border-radius: var(--r2); background: var(--field);
+}
+.origins-pending .row-hint { margin: 0; font-size: var(--fs-sm); color: var(--text); }
+.origins-pending-actions { display: flex; gap: var(--s2); margin-top: var(--s2); }
+
 /* ---------------- 窄窗口（最小宽 820） ----------------
  * 320px 的文本框在 820px 窗口下只给说明留 85px，中文会被折成 6 行；
  * 窗口越窄越应该把空间让给说明文字。 */
