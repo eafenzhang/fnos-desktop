@@ -70,6 +70,7 @@
   --danger-line: #4a2b2d;
   --danger-bg: #241a1b;
   --danger-text: #ff9b9e; /* 8.9:1 on --card */
+  --ok-text: #7ddba3;     /* 10.7:1 on --card：通过状态 */
   --error-line: #5a2a2d;
   --error-bg: #2a1719;
   --error-text: #ffb4ae;  /* 10.6:1 */
@@ -388,6 +389,37 @@ mark.hit {
   font-size: var(--fs-sm); line-height: 1.6; color: var(--muted);
   text-align: center;
 }
+
+/* ---------------- 连接测试四阶段面板 ----------------
+ * 常驻：不自动消失（旧的 3 秒 toast 会让用户来不及看清失败阶段）。
+ * 四态：通过 / 通过（隐含）/ 失败 / 未执行；只显示总耗时，不伪造分阶段耗时。 */
+.conn-panel {
+  margin: var(--s2) var(--s4) var(--s4);
+  padding: var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  background: var(--field);
+}
+.conn-panel[hidden] { display: none; }
+.conn-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: var(--s3);
+  margin-bottom: var(--s2);
+  font-size: var(--fs-sm); color: var(--text);
+}
+.conn-latency { color: var(--muted); font-variant-numeric: tabular-nums; }
+.conn-stage {
+  display: flex; align-items: baseline; gap: var(--s2);
+  padding: 2px 0; font-size: var(--fs-sm);
+}
+.conn-name { width: 44px; flex: none; color: var(--muted); }
+.conn-state { flex: none; }
+.conn-note { color: var(--faint); font-size: var(--fs-xs); }
+.conn-stage.is-pass .conn-state { color: var(--ok-text); }
+.conn-stage.is-implied .conn-state { color: var(--accent-text); }
+.conn-stage.is-fail .conn-state { color: var(--danger-text); }
+.conn-stage.is-skipped .conn-state { color: var(--faint); }
+.conn-message { margin: var(--s2) 0 0; font-size: var(--fs-sm); color: var(--muted); }
+.conn-message:empty { display: none; }
 
 /* ---------------- 滚动条（WebView2 = Chromium） ---------------- */
 * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
