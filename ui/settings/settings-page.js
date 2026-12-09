@@ -617,6 +617,44 @@ export function normalizeNasUrl(raw) {
   }
 }
 
+/**
+ * 私网 / 本机 host 判定：自签证书几乎只出现在这些地址上。
+ * 覆盖 192.168.x.x、10.x.x.x、172.16–31.x.x、127.x.x.x、`*.local` 与无点主机名（如 nas / localhost）。
+ * 纯函数，只吃 host（不含端口）；大小写不敏感，末尾的点按 FQDN 写法忽略。
+ * 非法的 IPv4 形状（如 999.1.1.1）按域名处理，不误判成私网。
+ */
+export function isPrivateHost(rawHost) {
+  const h = String(rawHost == null ? '' : rawHost).trim().toLowerCase().replace(/\.$/, '');
+  if (!h) return false;
+  if (h.endsWith('.local')) return true;
+  // 无点主机名：局域网机器名、localhost，以及 `[::1]` 这类 IPv6 字面量
+  if (!h.includes('.')) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (!m) return false;
+  const octets = m.slice(1).map(Number);
+  if (octets.some((n) => n > 255)) return false;
+  const [a, b] = octets;
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+/** 自签证书引导的行内提示文案（提示与单测共用这一份）。 */
+export const CERT_HINT_TEXT = '自签证书需要开启此项，开启后需重启程序生效';
+
+/**
+ * 保存的地址是否该给「自签证书」引导：私网 / 本机 host，或端口 5666（fnOS 默认的 HTTPS 端口）。
+ * 只看地址，不看配置——是否真的证书校验失败，用户点「测试连接」即可确认。
+ */
+export function needsSelfSignedHint(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl == null ? '' : rawUrl).trim());
+  } catch (e) {
+    return false;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  return isPrivateHost(u.hostname) || u.port === '5666';
+}
+
 /** `https://x/` → `https://x`（解析失败给空串；与 Rust `Url::origin()` 同一形状）。 */
 export function originOf(raw) {
   try {
@@ -1252,17 +1290,72 @@ function bindActions() {
 }
 
 /** 首次引导：标记已引导（本地存储），隐藏欢迎层。 */
-async function dismissWelcome() {
-  const doc = dom();
+async function dismissWelcome(deps = {}) {
+  const doc = deps.doc || dom();
   const layer = doc && doc.getElementById('welcome');
   if (layer) layer.hidden = true;
   try {
-    const store = await api.setLocalStore({ onboardingDone: 'true' });
+    const store = await (deps.api || api).setLocalStore({ onboardingDone: 'true' });
     state.localStore = store && typeof store === 'object' ? store : state.localStore;
   } catch (e) {
     // 本地存储写失败不阻断：下次启动 firstRun 已经是 false（config.json 已存在），
     // 欢迎层不会再弹。
   }
+}
+
+/** 证书行的节点 id（`settings.html` 与单测共用；`certRow` 是整行，`certHint` 是行内提示）。 */
+export const CERT_ROW_ID = 'certRow';
+export const CERT_HINT_ID = 'certHint';
+
+/**
+ * 首次引导的自签证书分支：切到「通用」→ 高亮「忽略 HTTPS 证书错误」那一行 → 行内提示。
+ *
+ * **不写任何配置**：`ignoreCertificateErrors` 是 WebView2 全局关证书，必须由用户自己点；
+ * 这里只负责把他带到正确的位置，并把「开启后需重启」说清楚。
+ * 返回是否真的显示了提示（公网 / 非法地址不打扰用户）。
+ */
+export function showCertHint(rawUrl, deps = {}) {
+  if (!needsSelfSignedHint(rawUrl)) return false;
+  const doc = deps.doc || dom();
+  if (!doc) return false;
+  (deps.selectSection || selectSection)('general');
+  const row = doc.getElementById(CERT_ROW_ID);
+  const hint = doc.getElementById(CERT_HINT_ID);
+  if (row && row.classList) row.classList.add('needs-cert');
+  if (hint) {
+    hint.textContent = CERT_HINT_TEXT;
+    hint.hidden = false;
+  }
+  if (row && typeof row.scrollIntoView === 'function') {
+    // 证书行在「通用」分页偏下：只高亮但看不见等于没做。
+    row.scrollIntoView({ block: 'nearest' });
+  }
+  return !!(row || hint);
+}
+
+/**
+ * 欢迎层「保存并进入桌面」的收尾（保存本身在调用方完成，本函数可单测）：
+ * 采纳配置 → 标记已引导 → 私网地址给自签证书引导 → 需要时重载主窗口。
+ * 这里**不写任何配置**（证书开关必须用户自己点）。
+ */
+export async function finishWelcomeSave(url, res, deps = {}) {
+  const depsApi = deps.api || api;
+  const doc = deps.doc || dom();
+  const notify = deps.notice || notice;
+  if (res && res.config) adoptConfig(res.config);
+  await dismissWelcome({ api: depsApi, doc });
+  const hintShown = showCertHint(url, { doc, selectSection: deps.selectSection });
+  if (res && res.needsReload) {
+    try {
+      await depsApi.reloadMain(null);
+    } catch (e) {
+      // 保存与重载是两个错误域（同 `commitPatch`）：落盘成功就别说成「保存失败」。
+      notify(`已保存，但主窗口重载失败：${(e && e.message) || e}（可点托盘「重新加载」）`, true);
+      return { ok: true, reloadFailed: true, hintShown };
+    }
+  }
+  notify('已保存 NAS 地址，正在加载桌面…');
+  return { ok: true, reloadFailed: false, hintShown };
 }
 
 /** 连接测试的共用按钮状态与结果提示。 */
@@ -1324,18 +1417,9 @@ function bindWelcome() {
         notice(`保存失败：${(e && e.message) || e}`, true);
         return;
       }
-      if (res && res.config) adoptConfig(res.config);
-      await dismissWelcome();
-      if (res && res.needsReload) {
-        try {
-          await api.reloadMain(null);
-        } catch (e) {
-          notice(`已保存，但主窗口重载失败：${(e && e.message) || e}（可点托盘「重新加载」）`, true);
-          save.disabled = false;
-          return;
-        }
-      }
-      notice('已保存 NAS 地址，正在加载桌面…');
+      // 采纳配置 / 标记已引导 / 自签证书提示 / 必要时重载，都在 finishWelcomeSave 里（可单测）。
+      const out = await finishWelcomeSave(url, res);
+      if (out.reloadFailed) save.disabled = false;
     });
     if (input) {
       input.addEventListener('keydown', (ev) => {
