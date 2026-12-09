@@ -136,10 +136,11 @@
             <button class="btn" id="nasUrlTest" type="button">测试连接</button>
           </div>
         </div>
-        <div class="row">
+        <div class="row" id="certRow">
           <div class="row-main">
             <div class="row-title">忽略 HTTPS 证书错误</div>
             <div class="row-desc">仅用于自签证书的局域网 NAS（https://192.168.x.x）。开启后所有页面都不再校验证书，只应在可信网络使用；重启程序后生效。</div>
+            <p class="row-hint" id="certHint" role="note" hidden></p>
           </div>
           <div class="row-control"><button class="switch" role="switch" aria-checked="false" data-patch="shell.ignoreCertificateErrors" data-kind="switch" aria-label="忽略 HTTPS 证书错误"></button></div>
         </div>
