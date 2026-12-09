@@ -64,6 +64,8 @@ export const state = {
   iconSelection: null,
   /** 设置窗本地存储（`local-store.json`）：首次引导的 onboardingDone 等。 */
   localStore: null,
+  /** 站点白名单的编辑草稿（`null` = 没有未保存改动）；写盘前必须先落草稿并确认重建。 */
+  originsDraft: null,
 };
 
 // ---------- 纯函数（可单测，不碰 DOM） ----------
@@ -296,6 +298,7 @@ export function renderConfig(view) {
       : '未设置';
   }
   renderSiteToggle();
+  renderOriginsList();
   renderNasProfiles();
   // meta 文本（版本 / 路径 / 上游版本）
   const meta = view.meta && typeof view.meta === 'object' ? view.meta : {};
@@ -595,6 +598,7 @@ export async function fetchSiteOrigin() {
 async function refreshSiteState() {
   state.siteOrigin = await fetchSiteOrigin();
   renderSiteToggle();
+  renderOriginsList();
 }
 
 /** 白名单里是否已有这个 origin（大小写不敏感；Rust 落在配置里的是小写）。 */
@@ -737,6 +741,286 @@ export function configForcedOrigins(config) {
   return [originOf(shell.nasUrl), originOf(shell.homeUrl)].filter(Boolean);
 }
 
+// ---------- 通用：站点白名单（mods.enabledOrigins） ----------
+//
+// 写入语义：`set_config` 对对象是深合并、对数组是**整体替换**（契约 §2），所以增/删/清空
+// 一律发完整数组，唯一入口是 `commitOrigins`；两个 UI 入口（列表 / #siteToggle）共用它。
+// 任何改动都会改 `shell_origins` → needsReload → 重建主窗口、关闭全部标签页，所以写盘前
+// 一律先落「草稿」并显示重建警告，用户确认后才提交（契约 §4）。
+
+/** 重建代价说明（设置页首屏与确认条共用这一句）。 */
+export const ORIGINS_RELOAD_WARNING = '保存后会重建主窗口，当前所有标签页会关闭。';
+
+/** 白名单输入的拒绝原因 → 行内文案（契约 §5）。 */
+export const ORIGIN_ERRORS = {
+  'not-http-origin': '只接受 http(s) 地址，例如 https://nas.local:5666',
+  'has-userinfo': '地址里不能带用户名/密码（凭据不会被写进配置文件）',
+  duplicate: '这个站点已经在白名单里了',
+};
+
+/**
+ * 白名单唯一合法入口：接受 URL 或 origin 文本，归一成 origin 或给出拒绝原因。
+ * - 非 http(s) / 解析失败 → `not-http-origin`（宿主存得进去但永不命中，必须在这里拦）；
+ * - 带 userinfo → `has-userinfo`（origin 会命中，但凭据会明文落盘——唯一"会生效却有害"的输入）；
+ * - 带路径 / 端口 / 大小写 → 接受并归一（`originOf` 与宿主 `origin()` 同语义）。
+ */
+export function normalizeOriginInput(raw) {
+  const text = String(raw == null ? '' : raw).trim();
+  const origin = originOf(text);
+  if (!origin) return { ok: false, reason: 'not-http-origin' };
+  if (/^[a-z]+:\/\/[^/@]*@/i.test(text)) return { ok: false, reason: 'has-userinfo' };
+  return { ok: true, origin: origin.toLowerCase() };
+}
+
+/** 去重（大小写不敏感、去空、保序）；与宿主 `normalize` 的 trim+小写+去重同语义。 */
+export function dedupeOrigins(list) {
+  const seen = new Set();
+  const out = [];
+  for (const item of Array.isArray(list) ? list : []) {
+    const o = String(item == null ? '' : item).trim().toLowerCase();
+    if (!o || seen.has(o)) continue;
+    seen.add(o);
+    out.push(o);
+  }
+  return out;
+}
+
+/** 删除一条（返回新数组，不改入参）。forced 项由 UI 先拦，不走到这里。 */
+export function removeOrigin(list, origin) {
+  const o = String(origin == null ? '' : origin).toLowerCase();
+  return dedupeOrigins(list).filter((x) => x !== o);
+}
+
+/**
+ * 强制放行的行（不可删）：`nasUrl` 的 origin 每次保存被宿主自动并入，
+ * `homeUrl` 的 origin 不进列表但闸门放行（契约 §3）。两者相同时只出一行。
+ */
+export function forcedOriginRows(config) {
+  const shell = (config && config.shell) || {};
+  const nas = originOf(shell.nasUrl);
+  const home = originOf(shell.homeUrl);
+  const rows = [];
+  if (nas) rows.push({ origin: nas, forced: true, source: 'nasUrl', label: '桌面地址' });
+  if (home && home !== nas) rows.push({ origin: home, forced: true, source: 'homeUrl', label: '官网入口' });
+  return rows;
+}
+
+/**
+ * 列表渲染数据（纯函数，供 UI 与单测共用）：强制放行在前、可删项在后。
+ * `draft` 非 null 时展示草稿（编辑期预览），`active` 标记主窗口当前正在访问的 origin。
+ */
+export function originRows(config, siteOrigin, draft) {
+  const saved = (config && config.mods && config.mods.enabledOrigins) || [];
+  const active = String(siteOrigin == null ? '' : siteOrigin).toLowerCase();
+  const forced = forcedOriginRows(config);
+  const forcedSet = new Set(forced.map((r) => r.origin));
+  const rows = forced.map((r) => ({
+    origin: r.origin, forced: true, source: r.source, label: r.label, removable: false, active: r.origin === active,
+  }));
+  for (const origin of dedupeOrigins(draft == null ? saved : draft)) {
+    if (forcedSet.has(origin)) continue; // 宿主自动并入的 nasUrl origin 已按强制放行渲染
+    rows.push({ origin, forced: false, source: 'user', label: '白名单', removable: true, active: origin === active });
+  }
+  return rows;
+}
+
+/** 编辑基线：有草稿用草稿，否则用最近一次 adopt 的白名单（单一来源，不维护第二份数组）。 */
+export function originsBase(config, draft) {
+  if (draft != null) return dedupeOrigins(draft);
+  return dedupeOrigins((config && config.mods && config.mods.enabledOrigins) || []);
+}
+
+/**
+ * 确认条文案（纯函数）：基础是重建代价；若删掉的正是当前访问的站点，再补一句后果
+ * ——那站不再注入，重建后主窗口回到桌面地址（契约 §4）。
+ */
+export function originsPendingText(config, siteOrigin, draft) {
+  const saved = originsBase(config, null);
+  const site = String(siteOrigin == null ? '' : siteOrigin).toLowerCase();
+  const next = dedupeOrigins(draft == null ? saved : draft);
+  const removingActive = !!site && originsInclude(saved, site) && !originsInclude(next, site);
+  return ORIGINS_RELOAD_WARNING
+    + (removingActive ? '「当前站点」被移除后不再注入，重建后主窗口回到桌面地址。' : '');
+}
+
+/**
+ * 唯一写入口（契约 §6）：整数组替换 → 采纳宿主返回值（它会去重/小写/并入 nasUrl origin）
+ * → 两个 UI 一起重画 → 需要时重建主窗口。返回是否成功写盘。
+ */
+export async function commitOrigins(next, deps = {}) {
+  if (!Array.isArray(next)) return false;
+  const deduped = dedupeOrigins(next);
+  const depsApi = deps.api || api;
+  const notify = deps.notice || notice;
+  const doc = deps.doc || dom();
+  let res;
+  try {
+    res = await depsApi.setConfig({ mods: { enabledOrigins: deduped } });
+  } catch (e) {
+    notify(`保存失败：${(e && e.message) || e}`, true);
+    return false;
+  }
+  if (res && res.config) adoptConfig(res.config);
+  state.originsDraft = null;
+  renderOriginsList({ doc });
+  renderSiteToggle({ doc });
+  if (res && res.needsReload) {
+    try {
+      await depsApi.reloadMain(null);
+    } catch (e) {
+      notify(`已保存，但主窗口重载失败：${(e && e.message) || e}（可点托盘「重新加载」）`, true);
+      return true;
+    }
+    notify('已保存，主窗口已重建（标签页已关闭）');
+    return true;
+  }
+  notify('已保存');
+  return true;
+}
+
+/** 落草稿（只改 UI，不写盘；重建警告条随之出现）。 */
+export function setOriginsDraft(next, deps = {}) {
+  if (!Array.isArray(next)) return;
+  state.originsDraft = dedupeOrigins(next);
+  renderOriginsList(deps);
+  renderSiteToggle(deps);
+}
+
+/** 取消编辑：丢掉草稿、回到磁盘上的值（全程零 IPC）。 */
+export function cancelOriginsChange(deps = {}) {
+  state.originsDraft = null;
+  renderOriginsList(deps);
+  renderSiteToggle(deps);
+}
+
+function showOriginError(reason, deps = {}) {
+  const doc = deps.doc || dom();
+  const el = doc && doc.getElementById('originError');
+  if (!el) return;
+  el.textContent = ORIGIN_ERRORS[reason] || ORIGIN_ERRORS['not-http-origin'];
+  el.hidden = false;
+}
+
+function clearOriginError(deps = {}) {
+  const doc = deps.doc || dom();
+  const el = doc && doc.getElementById('originError');
+  if (!el) return;
+  el.textContent = '';
+  el.hidden = true;
+}
+
+/** 把白名单画进设置页（origin/tag 全部 textContent，不拼 HTML）。 */
+export function renderOriginsList(deps = {}) {
+  const doc = deps.doc || dom();
+  const list = doc && doc.getElementById('originsList');
+  if (!list || typeof doc.createElement !== 'function') return;
+  const draft = state.originsDraft;
+  const rows = originRows(state.config, state.siteOrigin, draft);
+  const pending = doc.getElementById('originsPending');
+  const pendingText = doc.getElementById('originsPendingText');
+  if (pending) pending.hidden = draft == null;
+  if (pending && pendingText && draft != null) {
+    // 删掉「当前正在访问的站点」时把后果说清楚：重建后回到桌面地址，该站不再注入。
+    pendingText.textContent = originsPendingText(state.config, state.siteOrigin, draft);
+  }
+  list.textContent = '';
+  for (const row of rows) {
+    const item = doc.createElement('div');
+    item.className = 'origin-item' + (row.active ? ' active' : '');
+    const main = doc.createElement('div');
+    main.className = 'origin-main';
+    const url = doc.createElement('div');
+    url.className = 'origin-url';
+    url.textContent = row.origin;
+    main.appendChild(url);
+    const tag = doc.createElement('div');
+    tag.className = 'origin-tag';
+    const state0 = row.active ? ' · 当前站点' : '';
+    tag.textContent = row.forced
+      ? `自动放行（${row.label}${state0}）`
+      : (row.active ? '当前站点' : '额外放行');
+    main.appendChild(tag);
+    item.appendChild(main);
+    if (row.removable) {
+      const del = doc.createElement('button');
+      del.type = 'button';
+      del.className = 'btn danger';
+      del.textContent = '移除';
+      del.addEventListener('click', () => { removeOriginFromList(row.origin); });
+      item.appendChild(del);
+    }
+    list.appendChild(item);
+  }
+  if (!rows.some((r) => r.removable)) {
+    const empty = doc.createElement('div');
+    empty.className = 'items-empty';
+    empty.textContent = '除桌面地址外没有额外放行的站点';
+    list.appendChild(empty);
+  }
+}
+
+function addOriginFromInput() {
+  const doc = dom();
+  if (!doc) return;
+  const input = doc.getElementById('originInput');
+  const parsed = normalizeOriginInput(input && input.value);
+  if (!parsed.ok) {
+    showOriginError(parsed.reason);
+    return;
+  }
+  const base = originsBase(state.config, state.originsDraft);
+  const forced = forcedOriginRows(state.config).map((r) => r.origin);
+  if (base.includes(parsed.origin) || forced.includes(parsed.origin)) {
+    showOriginError('duplicate');
+    return;
+  }
+  clearOriginError();
+  if (input) input.value = '';
+  setOriginsDraft([...base, parsed.origin]);
+}
+
+function removeOriginFromList(origin) {
+  const base = originsBase(state.config, state.originsDraft);
+  if (!base.includes(origin)) return;
+  clearOriginError();
+  setOriginsDraft(removeOrigin(base, origin));
+}
+
+function clearOriginsDraft() {
+  if (!originsBase(state.config, state.originsDraft).length) return;
+  clearOriginError();
+  setOriginsDraft([]);
+}
+
+function bindOrigins() {
+  const doc = dom();
+  if (!doc) return;
+  const add = doc.getElementById('originAdd');
+  if (add) add.addEventListener('click', () => { addOriginFromInput(); });
+  const input = doc.getElementById('originInput');
+  if (input) {
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); addOriginFromInput(); }
+    });
+  }
+  const clear = doc.getElementById('originsClear');
+  if (clear) clear.addEventListener('click', () => { clearOriginsDraft(); });
+  const cancel = doc.getElementById('originsCancel');
+  if (cancel) cancel.addEventListener('click', () => { cancelOriginsChange(); });
+  const save = doc.getElementById('originsSave');
+  if (save) {
+    save.addEventListener('click', async () => {
+      if (state.originsDraft == null) return;
+      save.disabled = true;
+      try {
+        await commitOrigins(state.originsDraft);
+      } finally {
+        save.disabled = false;
+      }
+    });
+  }
+}
+
 // ---------- 通用：NAS 地址簿 ----------
 
 function currentNasProfiles() {
@@ -866,13 +1150,13 @@ async function saveCurrentNasProfile() {
   notice('已保存当前 NAS 地址');
 }
 
-function renderSiteToggle() {
-  const doc = dom();
+function renderSiteToggle(deps = {}) {
+  const doc = deps.doc || dom();
   if (!doc) return;
   const toggle = doc.getElementById('siteToggle');
   const desc = doc.getElementById('siteOriginDesc');
   const origin = state.siteOrigin;
-  const origins = (state.config && state.config.mods && state.config.mods.enabledOrigins) || [];
+  const origins = originsBase(state.config, state.originsDraft);
   const forced = origin
     ? configForcedOrigins(state.config).some((o) => o.toLowerCase() === origin.toLowerCase())
     : false;
@@ -888,15 +1172,18 @@ function renderSiteToggle() {
   }
 }
 
+/**
+ * 「为当前站点注入」开关：只落草稿，不直接写盘——与列表编辑共用同一条
+ * 「保存并重建主窗口」确认（契约 §4/§6：白名单任何改动前都要有明确提示）。
+ */
 async function toggleSiteInjection() {
   const doc = dom();
   const toggle = doc && doc.getElementById('siteToggle');
   if (!toggle || !state.siteOrigin) return;
-  if (!state.siteOrigin) return;
-  const origins = (state.config && state.config.mods && state.config.mods.enabledOrigins) || [];
-  const next = toggleOrigin(origins, state.siteOrigin, toggle.getAttribute('aria-checked') !== 'true');
-  toggle.setAttribute('aria-checked', originsInclude(next, state.siteOrigin) ? 'true' : 'false');
-  await commitPatch({ mods: { enabledOrigins: next } });
+  const base = originsBase(state.config, state.originsDraft);
+  const on = !originsInclude(base, state.siteOrigin);
+  clearOriginError();
+  setOriginsDraft(toggleOrigin(base, state.siteOrigin, on));
 }
 
 // ---------- 桌面：完美图标逐项 ----------
@@ -1507,6 +1794,7 @@ export async function boot() {
   }
   bindControls();
   bindActions();
+  bindOrigins();
   bindWelcome();
   const nasTest = doc.getElementById('nasUrlTest');
   if (nasTest) {
