@@ -33,9 +33,9 @@ use tauri::{AppHandle, Manager, Runtime};
 
 /// 本壳的 GitHub 仓库（`owner/repo`）。
 ///
-/// 必须与 `ui/settings/chrome-shim.js` 的 `APP_REPO_URL`
-/// （`https://github.com/eafenzhang/fnos-desktop`）指向同一个仓库——
-/// tests/chrome-shim.test.mjs 有跨语言一致性断言。
+/// 与 `ui/settings/settings-page.js` 的 `UPSTREAM_REPO_URL` 分开维护：后者指向上游界面美化
+/// 资源仓库（`aurysian-yan/fnOS_UI_Mods`，设置页「打开仓库」用），本常量只用于本壳自己的
+/// Release 检查——两者不是同一个仓库，不要合并。
 pub const APP_REPO_SLUG: &str = "eafenzhang/fnos-desktop";
 
 /// GitHub Releases 的 latest 端点（跟随仓库最新的**正式**发布）。

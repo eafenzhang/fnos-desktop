@@ -24,7 +24,7 @@ pub const LICENSE_RESOURCE: &str = "fnos-mods/LICENSE";
 pub const NOTICE_RESOURCE: &str = "fnos-mods/NOTICE";
 
 /// 源码树里 vendored 资源的位置。仅用于 `resource_dir()` 取不到时兜底
-/// （与设置窗 `ui/settings/app.js` 的 `VENDOR_DIR` 同值）。
+/// （T14g 上游设置窗口退役后设置页不再自算 `VENDOR_DIR`，这里是唯一一份）。
 const VENDOR_SOURCE_DIR: &str = "src-tauri/assets/fnos-mods";
 
 /// 解析一个随包合规件的**实际**位置。
@@ -39,8 +39,8 @@ const VENDOR_SOURCE_DIR: &str = "src-tauri/assets/fnos-mods";
 ///   （`tauri-build-2.7.0/src/lib.rs:171-190` 的 `copy_resources`，由 `build.rs` 走到），
 ///   所以开发版与安装版报出的是**同一个形状**的路径，且都存在。
 ///
-/// `resource_dir()` 失败（理论上不会）时退回源码树位置：宁可给一个与设置窗
-/// `VENDOR_DIR` 文案一致的相对路径，也不给空串。
+/// `resource_dir()` 失败（理论上不会）时退回源码树位置：宁可给一个与安装版
+/// 同形状的相对路径，也不给空串。
 pub fn compliance_path(resource_dir: Option<&Path>, rel: &str) -> String {
     let raw = match resource_dir {
         // 逐段 push：`rel` 按 `bundle.resources` 映射右侧的写法用 `/` 分隔，而 Windows 上
@@ -51,7 +51,7 @@ pub fn compliance_path(resource_dir: Option<&Path>, rel: &str) -> String {
             path.extend(rel.split('/'));
             path.display().to_string()
         }
-        // 回落路径与设置窗 `app.js` 的 `VENDOR_DIR` 写法一致（正斜杠）
+        // 回落路径与 `bundle.resources` 映射的写法一致（正斜杠）
         None => {
             let name = Path::new(rel).file_name().unwrap_or_else(|| rel.as_ref());
             format!("{VENDOR_SOURCE_DIR}/{}", name.display())
@@ -113,7 +113,7 @@ mod tests {
         assert!(!compliance_path(Some(dir), LICENSE_RESOURCE).contains("assets"));
     }
 
-    /// 资源目录取不到时退回源码树相对路径，写法与 `app.js` 的 `VENDOR_DIR` 一致。
+    /// 资源目录取不到时退回源码树相对路径，写法与 `bundle.resources` 映射一致（正斜杠）。
     #[test]
     fn compliance_path_falls_back_to_the_source_tree() {
         assert_eq!(
