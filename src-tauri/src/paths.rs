@@ -73,7 +73,7 @@ pub fn compliance_path(resource_dir: Option<&Path>, rel: &str) -> String {
 ///
 /// 只剥盘符形式（`\\?\C:\` / `\\?\C:/`）。`\\?\UNC\server\share` 与
 /// `\\?\Volume{…}\` 不做转换——它们剥掉前缀会变成**另一个**路径，宁可不改。
-fn strip_verbatim_prefix(path: &str) -> &str {
+pub(crate) fn strip_verbatim_prefix(path: &str) -> &str {
     let Some(rest) = path.strip_prefix(r"\\?\") else {
         return path;
     };

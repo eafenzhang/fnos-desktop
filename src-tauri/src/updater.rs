@@ -26,7 +26,7 @@
 use crate::commands::{save_window_geom, AppState};
 use crate::logfile::flog;
 use crate::paths::config_dir;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
 use tauri::{AppHandle, Manager, Runtime};
@@ -128,6 +128,32 @@ pub fn validate_mirror_prefix(prefix: &str) -> Result<String, String> {
     Ok(p.trim_end_matches('/').to_string())
 }
 
+/// 校验用户配置的更新代理（`shell.updateProxy`）：空 = 直连；否则必须是带主机名的
+/// **http** 代理地址，并交给 ureq 解析（含可选的 `user:pass@`）。
+///
+/// HTTPS 目标也走 `http://` 代理（CONNECT 隧道），这是 ureq 的协议支持面；
+/// `https://` 代理地址本身会被 ureq 拒绝，这里提前给出可读原因。
+/// 错误文案**不回显原始代理串**：它可能含密码；只报 scheme / 主机层面的原因。
+pub fn validate_proxy(raw: &str) -> Result<Option<ureq::Proxy>, String> {
+    let p = raw.trim();
+    if p.is_empty() {
+        return Ok(None);
+    }
+    let u = url::Url::parse(p).map_err(|_| "代理地址不是合法 URL".to_string())?;
+    if u.scheme() != "http" {
+        return Err(format!(
+            "代理只支持 http://（HTTPS 网站也会经它隧道访问；实际 {}）",
+            u.scheme()
+        ));
+    }
+    if u.host_str().is_none_or(str::is_empty) {
+        return Err("代理地址缺少主机名".into());
+    }
+    ureq::Proxy::new(p)
+        .map(Some)
+        .map_err(|e| format!("代理地址不可用：{e}"))
+}
+
 /// 组装最终下载 URL：未配置镜像 → 原始 GitHub URL；配置了 → `前缀/原始 URL`。
 fn resolve_download_url(raw: &str, mirror_prefix: &str) -> Result<String, String> {
     let raw = validate_download_url(raw)?;
@@ -225,10 +251,108 @@ pub fn status<R: Runtime>(app: &AppHandle<R>) -> UpdateStatus {
 }
 
 /// 就地改状态（没有托管状态时静默跳过——启动早期的调用不该 panic）。
+///
+/// **阶段变化**时顺带更新托盘 tooltip：托盘没有徽标/气泡 API，常驻提示只能放 tooltip；
+/// 下载进度每 120ms 写一次，不能每次刷。
 fn edit_status<R: Runtime>(app: &AppHandle<R>, f: impl FnOnce(&mut UpdateStatus)) {
-    if let Some(state) = app.try_state::<AppState>() {
-        f(&mut state.update.lock().unwrap());
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let (changed, phase, latest) = {
+        let mut guard = state.update.lock().unwrap();
+        let prev = guard.phase;
+        f(&mut guard);
+        (prev != guard.phase, guard.phase, guard.latest.clone())
+    };
+    if changed {
+        sync_update_tooltip(app, phase, latest.as_deref());
+        push_update_badge(app, phase, latest.as_deref());
     }
+}
+
+/// 把「有新版本」推给标签栏（标题栏上的小徽标；点击打开设置 → 更新）。
+fn push_update_badge<R: Runtime>(app: &AppHandle<R>, phase: &str, latest: Option<&str>) {
+    let Some(titlebar) = app.get_webview(crate::commands::TITLEBAR_WEBVIEW) else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "available": phase == phase::READY,
+        "version": latest.unwrap_or(""),
+    });
+    let _ = titlebar.eval(format!(
+        "window.__FNOS_UPDATE_SET__ && window.__FNOS_UPDATE_SET__({payload});"
+    ));
+}
+
+fn sync_update_tooltip<R: Runtime>(app: &AppHandle<R>, phase: &str, latest: Option<&str>) {
+    let version = latest.unwrap_or("");
+    let text = match phase {
+        phase::READY => {
+            if version.is_empty() {
+                "fnOS — 新版本已下载".to_string()
+            } else {
+                format!("fnOS — 新版本 {version} 已下载，可在设置中安装")
+            }
+        }
+        phase::CHECKING => "fnOS — 正在检查更新…".to_string(),
+        phase::DOWNLOADING => match version {
+            "" => "fnOS — 正在下载更新…".to_string(),
+            v => format!("fnOS — 正在下载 {v}…"),
+        },
+        phase::INSTALLING => "fnOS — 正在安装并重启…".to_string(),
+        phase::ERROR => "fnOS — 更新失败（详见设置 → 更新）".to_string(),
+        _ => "fnOS".to_string(),
+    };
+    crate::tray::set_update_tooltip(app, &text);
+}
+
+/// 上次已下载好的更新包（内存状态优先，其次磁盘上的 `state.json`）。
+#[derive(Debug, Clone)]
+struct ReadySnapshot {
+    version: String,
+    installer: String,
+    has_digest: bool,
+}
+
+fn ready_snapshot<R: Runtime>(app: &AppHandle<R>) -> Option<ReadySnapshot> {
+    let s = status(app);
+    if s.phase == phase::READY {
+        if let (Some(version), Some(installer)) = (s.latest.clone(), s.installer.clone()) {
+            return Some(ReadySnapshot {
+                version,
+                installer,
+                has_digest: s.has_digest,
+            });
+        }
+    }
+    load_ready_state().map(|r| ReadySnapshot {
+        version: r.version,
+        installer: r.installer,
+        has_digest: r.sha256.is_some(),
+    })
+}
+
+/// 检查/下载失败时：若已有可安装的包，就保持 `ready` 并把失败原因写进 message；
+/// 否则进入 `error`。这样「已经下载好、只是这次检查网络失败」不会丢掉安装按钮。
+fn fail_or_keep_ready<R: Runtime>(
+    app: &AppHandle<R>,
+    previous: &Option<ReadySnapshot>,
+    message: impl Into<String>,
+) {
+    let message = message.into();
+    if let Some(prev) = previous {
+        flog!("[fnos] 更新检查失败，但保留已下载包 {}：{message}", prev.version);
+        edit_status(app, |s| {
+            s.phase = phase::READY;
+            s.message = format!("{message}；已下载的 {} 仍可安装。", prev.version);
+            s.latest = Some(prev.version.clone());
+            s.installer = Some(prev.installer.clone());
+            s.has_digest = prev.has_digest;
+            s.bytes_per_sec = None;
+        });
+        return;
+    }
+    fail(app, message);
 }
 
 /// 进入失败态并写一行日志（设置页直接显示 `message`）。
@@ -397,11 +521,18 @@ fn installer_looks_complete(path: &std::path::Path, expected_sha256: Option<&str
 }
 
 /// 请求 latest release 的完整 JSON。任何失败（DNS / 超时 / 非 2xx / JSON 不认识）都带
-/// 简短原因返回 `Err`——托盘那边会原样告诉用户。
-fn fetch_latest_release() -> Result<Value, String> {
-    let body = ureq::get(RELEASES_LATEST_API)
+/// 简短原因返回 `Err`——设置页会原样显示给用户。
+fn fetch_latest_release(proxy: Option<&ureq::Proxy>) -> Result<Value, String> {
+    let mut builder = ureq::AgentBuilder::new()
+        .https_only(true)
+        .timeout(std::time::Duration::from_secs(API_TIMEOUT_SECS));
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(proxy.clone());
+    }
+    let body = builder
+        .build()
+        .get(RELEASES_LATEST_API)
         .set("User-Agent", concat!("fnos-desktop/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(API_TIMEOUT_SECS))
         .call()
         .map_err(|e| format!("{e}"))?
         .into_string()
@@ -457,17 +588,167 @@ fn copy_with_progress(
 ///
 /// 目标目录是**参数**（生产走 `config_dir()/updates`）：单测可以直接用临时目录，
 /// 不碰真实配置目录。
+/// 清理上次中断留下的 `.part` 下载临时文件。
+///
+/// 进程被杀 / 托盘退出时下载循环来不及走错误分支删除临时文件，单文件上限 256 MiB，
+/// 长期使用会让 `%APPDATA%` 无界增长。启动时（单实例已就位，不会与另一个下载抢文件）
+/// 扫一遍 `updates/`，只删 `.part`——已完成的安装包留给「检查更新」复用/安装。
+pub fn cleanup_partial_downloads() {
+    let dir = crate::paths::config_dir().join("updates");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return; // 目录不存在 = 从没下载过，正常
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_part = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".part"));
+        if !is_part {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            flog!(
+                "[fnos] 已清理中断的更新下载临时文件：{}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// `updates/state.json`：上次**已下载并校验**的更新包。进程重启后仍能「立即安装」。
+///
+/// 只存最小事实：版本、安装包绝对路径、期望 sha256（没有 digest 的老 release 为 `None`）。
+/// 读取时**全部重新校验**（路径必须在 `updates/` 下、文件名形态、哈希/体积），
+/// 绝不因为「文件是宿主自己写的」就跳过检查——`state.json` 在用户可写的配置目录里。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadyStateFile {
+    version: String,
+    installer: String,
+    sha256: Option<String>,
+}
+
+fn ready_state_path() -> std::path::PathBuf {
+    config_dir().join("updates").join("state.json")
+}
+
+fn write_ready_state(
+    version: &str,
+    installer: &std::path::Path,
+    sha256: Option<&str>,
+) -> Result<(), String> {
+    let path = ready_state_path();
+    let Some(dir) = path.parent() else {
+        return Err("更新目录不可用".into());
+    };
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
+    let state = ReadyStateFile {
+        version: version.to_string(),
+        installer: installer.display().to_string(),
+        sha256: sha256.map(str::to_string),
+    };
+    let text = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("state.json.{}.{}.tmp", std::process::id(), seq));
+    if let Err(e) = std::fs::write(&tmp, text.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入更新状态失败：{e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换更新状态失败：{e}"));
+    }
+    Ok(())
+}
+
+fn clear_ready_state() {
+    let _ = std::fs::remove_file(ready_state_path());
+}
+
+/// 对一个从磁盘读到的 `ReadyStateFile` 做**完整**校验；任何一项不成立都返回 `None`。
+///
+/// `trusted` 是路径准入（生产传 [`installer_path_is_trusted`]，测试传临时目录判定）。
+fn validate_ready_state<F>(state: ReadyStateFile, trusted: F) -> Option<ReadyStateFile>
+where
+    F: Fn(&std::path::Path) -> bool,
+{
+    // 版本必须可解析且严格新于当前版本（升级成功后旧包自然作废）。
+    if parse_tag_version(&state.version).is_none() || !is_newer(&state.version, current_version()) {
+        return None;
+    }
+    let path = std::path::PathBuf::from(&state.installer);
+    if !trusted(&path) {
+        return None;
+    }
+    let name_ok = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| safe_asset_name(n) && n.ends_with("x64-setup.exe"));
+    if !name_ok {
+        return None;
+    }
+    if let Some(expected) = state.sha256.as_deref() {
+        if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    if !installer_looks_complete(&path, state.sha256.as_deref()) {
+        return None;
+    }
+    Some(state)
+}
+
+/// 读取并完整校验 `state.json`；任何一项不成立都清掉文件并返回 `None`。
+fn load_ready_state() -> Option<ReadyStateFile> {
+    let raw = std::fs::read_to_string(ready_state_path()).ok()?;
+    let Some(state) = serde_json::from_str::<ReadyStateFile>(&raw).ok() else {
+        clear_ready_state();
+        return None;
+    };
+    let validated = validate_ready_state(state, installer_path_is_trusted);
+    if validated.is_none() {
+        flog!("[fnos] 更新状态无效（版本/路径/哈希不符），已清理");
+        clear_ready_state();
+    }
+    validated
+}
+
+/// 启动时恢复「上次已下载好」的更新包（如果有）。失败静默：更新只是附加功能。
+pub fn restore_ready_state<R: Runtime>(app: &AppHandle<R>) {
+    let Some(state) = load_ready_state() else {
+        return;
+    };
+    edit_status(app, |s| {
+        *s = UpdateStatus {
+            phase: phase::READY,
+            latest: Some(state.version.clone()),
+            message: format!("已下载新版本 {}（上次会话），可直接安装。", state.version),
+            installer: Some(state.installer.clone()),
+            has_digest: state.sha256.is_some(),
+            ..UpdateStatus::default()
+        };
+    });
+    flog!(
+        "[fnos] 已恢复上次下载好的更新包：{}（{}）",
+        state.installer,
+        state.version
+    );
+}
+
 fn download_installer_with_progress(
     dir: &std::path::Path,
     download_url: &str,
     file_name: &str,
     mirror_prefix: &str,
+    proxy: Option<&ureq::Proxy>,
     expected_sha256: Option<&str>,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
     let dest = dir.join(file_name);
-    // P1-6：`.part` 名带进程 id。两次「检查更新」并发时（快速连点托盘菜单）它们各写各的
+    // P1-6：`.part` 名带进程 id。两次「检查更新」并发时（快速连点检查按钮）它们各写各的
     // 临时文件，不会互相截断；最后两个线程都 rename 到同一个 dest，内容同源同哈希，
     // 谁赢都对。
     let part = dir.join(format!("{file_name}.{}.part", std::process::id()));
@@ -485,12 +766,15 @@ fn download_installer_with_progress(
     let target = resolve_download_url(download_url, mirror_prefix)?;
     // 连接超时单列 15s：os error 10060 这类连接失败必须快速返回，
     // 不然按总超时 120s 重试一次就是最长 4 分钟白等。
-    let agent = ureq::AgentBuilder::new()
+    let mut agent_builder = ureq::AgentBuilder::new()
         // 只允许 HTTPS：默认会跟随 3xx，若某次重定向被降级到 http，TLS 保护就静默消失了。
         .https_only(true)
         .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
-        .build();
+        .timeout(std::time::Duration::from_secs(DOWNLOAD_TIMEOUT_SECS));
+    if let Some(proxy) = proxy {
+        agent_builder = agent_builder.proxy(proxy.clone());
+    }
+    let agent = agent_builder.build();
     let mut last_err: Option<String> = None;
     let mut reader = None;
     let mut declared_len: Option<u64> = None;
@@ -526,7 +810,7 @@ fn download_installer_with_progress(
     }
     let Some(mut reader) = reader else {
         return Err(format!(
-            "{}。直连 GitHub 不稳定时，可在 config.json 的 shell.updateMirrorPrefix 配置加速前缀（形如 https://your-mirror.example.com/ ，前缀 + 原始 GitHub 地址）后重试",
+            "{}。直连 GitHub 不稳定时，可在设置 → 更新里配置代理或下载加速镜像（镜像形如 https://your-mirror.example.com/ ，前缀 + 原始 GitHub 地址）后重试",
             last_err.unwrap_or_else(|| "未知错误".into())
         ));
     };
@@ -555,6 +839,17 @@ fn download_installer_with_progress(
     if size < MIN_INSTALLER_BYTES {
         let _ = std::fs::remove_file(&part);
         return Err(format!("下载的安装包不完整（{size} 字节）"));
+    }
+    // 服务器声明的长度必须与实际字节数一致：镜像在 1 MB 之后静默截断、却以正常的 EOF
+    // 结束响应时，旧实现会把它当完整包（有 digest 时由哈希兜住；没有 digest 的老 release
+    // 则一路进入 READY，直到安装器才失败）。
+    if let Some(expected_len) = declared_len {
+        if expected_len > 0 && size != expected_len {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!(
+                "下载的安装包与服务器声明的长度不一致（声明 {expected_len} 字节，实际 {size} 字节）。已丢弃，请重试。"
+            ));
+        }
     }
     progress(size, declared_len.or(Some(size)));
     // P1-5：下载完成后的**内容**校验。配了镜像前缀时，GitHub 的 HTTPS 不再是唯一来源，
@@ -705,21 +1000,38 @@ pub fn run_check<R: Runtime>(app: AppHandle<R>) {
     let Some(_guard) = UpdateCheckGuard::acquire() else {
         return; // 已在跑：设置页读到的就是那一轮的状态
     };
+    // 先记住「上次已经下载好」的包：检查/下载失败时保持 ready，而不是把安装按钮藏掉。
+    let previous = ready_snapshot(&app);
     edit_status(&app, |s| {
         *s = UpdateStatus {
             phase: phase::CHECKING,
             message: "正在检查更新…".into(),
+            latest: previous.as_ref().map(|p| p.version.clone()),
+            installer: previous.as_ref().map(|p| p.installer.clone()),
+            has_digest: previous.as_ref().is_some_and(|p| p.has_digest),
             ..UpdateStatus::default()
         };
     });
     let current = current_version();
-    let mirror_prefix = crate::commands::current(&app).shell.update_mirror_prefix;
-    let release = match fetch_latest_release() {
+    let (mirror_prefix, proxy_raw) = {
+        let cfg = crate::commands::current(&app);
+        (cfg.shell.update_mirror_prefix, cfg.shell.update_proxy)
+    };
+    let proxy = match validate_proxy(&proxy_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            return fail_or_keep_ready(&app, &previous, format!("更新代理配置无效：{e}"))
+        }
+    };
+    let release = match fetch_latest_release(proxy.as_ref()) {
         Ok(r) => r,
         Err(e) => {
-            return fail(
+            return fail_or_keep_ready(
                 &app,
-                format!("检查更新失败：{e}。请确认本机可以访问 github.com。"),
+                &previous,
+                format!(
+                    "检查更新失败：{e}。请确认本机可以访问 github.com；网络受限时可在设置 → 更新里配置代理或下载加速镜像。"
+                ),
             );
         }
     };
@@ -732,12 +1044,28 @@ pub fn run_check<R: Runtime>(app: AppHandle<R>) {
     // 两条「无法识别」先各自如实报告（比一句笼统的「没有更新」有用得多），
     // 真正的比较只走 `is_newer` 这一处——两处口径分叉正是这类版本判断最容易出的错。
     if parse_tag_version(&tag).is_none() {
-        return fail(&app, format!("线上版本号无法识别（tag：{tag}）。"));
+        return fail_or_keep_ready(&app, &previous, format!("线上版本号无法识别（tag：{tag}）。"));
     }
     if parse_tag_version(current).is_none() {
-        return fail(&app, format!("当前版本号无法识别（{current}）。"));
+        return fail_or_keep_ready(&app, &previous, format!("当前版本号无法识别（{current}）。"));
     }
     if !is_newer(&tag, current) {
+        if let Some(prev) = &previous {
+            // 线上 latest 不比当前新，但本地还有一个（更早发布、未安装的）新版本包：
+            // 仍然保留 ready，用户可以直接装。
+            edit_status(&app, |s| {
+                s.phase = phase::READY;
+                s.message = format!(
+                    "已是最新版本（v{current}）；已下载的 {} 仍可安装。",
+                    prev.version
+                );
+                s.latest = Some(prev.version.clone());
+                s.installer = Some(prev.installer.clone());
+                s.has_digest = prev.has_digest;
+                s.bytes_per_sec = None;
+            });
+            return;
+        }
         edit_status(&app, |s| {
             s.phase = phase::UP_TO_DATE;
             s.message = format!("已是最新版本（v{current}）。");
@@ -748,13 +1076,17 @@ pub fn run_check<R: Runtime>(app: AppHandle<R>) {
     let (download_url, file_name, expected_sha256) = match pick_installer_asset(&release) {
         Ok((url, name, digest)) if safe_asset_name(&name) => (url, name, digest),
         Ok((_, name, _)) => {
-            return fail(&app, format!("资产文件名不可用（{name}），已放弃下载。"));
+            return fail_or_keep_ready(
+                &app,
+                &previous,
+                format!("资产文件名不可用（{name}），已放弃下载。"),
+            );
         }
-        Err(e) => return fail(&app, e),
+        Err(e) => return fail_or_keep_ready(&app, &previous, e),
     };
     let validated = match validate_download_url(&download_url) {
         Ok(u) => u,
-        Err(e) => return fail(&app, e),
+        Err(e) => return fail_or_keep_ready(&app, &previous, e),
     };
     edit_status(&app, |s| {
         s.phase = phase::DOWNLOADING;
@@ -776,6 +1108,7 @@ pub fn run_check<R: Runtime>(app: AppHandle<R>) {
         &validated,
         &file_name,
         &mirror_prefix,
+        proxy.as_ref(),
         expected_sha256.as_deref(),
         &mut |done, total| {
             let now = std::time::Instant::now();
@@ -795,20 +1128,26 @@ pub fn run_check<R: Runtime>(app: AppHandle<R>) {
         },
     );
     match result {
-        Ok(path) => edit_status(&app, |s| {
-            s.phase = phase::READY;
-            s.downloaded = s.total.unwrap_or(s.downloaded);
-            s.bytes_per_sec = None;
-            s.installer = Some(path.display().to_string());
-            // 没有 digest 的老 release 只能按体积判定：这是真实的安全缺口，安装按钮旁
-            // 必须明确写出来（不能只在 app.log 里留一行用户永远看不到的字）。
-            s.message = if s.has_digest {
-                format!("新版本 {tag} 已下载（sha256 已校验）。")
-            } else {
-                format!("新版本 {tag} 已下载（该 release 没有 digest，只做了体积校验）。")
-            };
-        }),
-        Err(e) => fail(&app, e),
+        Ok(path) => {
+            // 持久化「已下载并校验」：进程重启后仍能直接安装（同一份校验在加载时重做）。
+            if let Err(e) = write_ready_state(&tag, &path, expected_sha256.as_deref()) {
+                flog!("[fnos] 更新状态持久化失败（本次会话内仍可安装）：{e}");
+            }
+            edit_status(&app, |s| {
+                s.phase = phase::READY;
+                s.downloaded = s.total.unwrap_or(s.downloaded);
+                s.bytes_per_sec = None;
+                s.installer = Some(path.display().to_string());
+                // 没有 digest 的老 release 只能按体积判定：这是真实的安全缺口，安装按钮旁
+                // 必须明确写出来（不能只在 app.log 里留一行用户永远看不到的字）。
+                s.message = if s.has_digest {
+                    format!("新版本 {tag} 已下载（sha256 已校验）。")
+                } else {
+                    format!("新版本 {tag} 已下载（该 release 没有 digest，只做了体积校验）。")
+                };
+            })
+        }
+        Err(e) => fail_or_keep_ready(&app, &previous, e),
     }
 }
 
@@ -1170,6 +1509,72 @@ mod tests {
         );
     }
 
+    /// 版本检查 API 必须**由 repo slug 派生**：仓库改名/手误改常量时，测试不能还全绿。
+    #[test]
+    fn release_api_is_derived_from_the_repo_slug() {
+        assert_eq!(
+            RELEASES_LATEST_API,
+            format!("https://api.github.com/repos/{APP_REPO_SLUG}/releases/latest")
+        );
+        assert_eq!(DOWNLOAD_HOST, "github.com");
+        assert!(DOWNLOAD_PATH_PREFIX.starts_with("/releases/download/"));
+    }
+
+    /// 持久化的 ready 状态：加载时重新校验版本 / 路径 / 文件名 / 哈希，任何一项不符都拒绝。
+    #[test]
+    fn persisted_ready_state_is_revalidated_on_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "fnos-ready-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fnOS_9.9.9_x64-setup.exe");
+        // installer_looks_complete 的体积下限是 1 MB
+        let bytes = vec![0x5au8; 1_000_000];
+        std::fs::write(&file, &bytes).unwrap();
+        let digest = file_sha256(&file).unwrap();
+        let trusted = |p: &std::path::Path| p.starts_with(&dir);
+
+        let good = ReadyStateFile {
+            version: "v9.9.9".into(),
+            installer: file.display().to_string(),
+            sha256: Some(digest.clone()),
+        };
+        assert!(validate_ready_state(good.clone(), trusted).is_some(), "合法状态必须接受");
+
+        let mut wrong_hash = good.clone();
+        wrong_hash.sha256 = Some("0".repeat(64));
+        assert!(validate_ready_state(wrong_hash, trusted).is_none(), "哈希不符必须拒绝");
+
+        let mut old_version = good.clone();
+        old_version.version = "v0.0.1".into();
+        assert!(validate_ready_state(old_version, trusted).is_none(), "不比当前新必须拒绝");
+
+        let mut bad_name = good.clone();
+        bad_name.installer = dir.join("payload.exe").display().to_string();
+        assert!(validate_ready_state(bad_name, trusted).is_none(), "文件名形态必须拒绝");
+
+        let mut outside = good.clone();
+        outside.installer = std::env::temp_dir()
+            .join("outside-x64-setup.exe")
+            .display()
+            .to_string();
+        assert!(validate_ready_state(outside, trusted).is_none(), "越界路径必须拒绝");
+
+        // 没有 digest 的老 release：体积够即接受（与下载路径同一策略）
+        let no_digest = ReadyStateFile {
+            version: "v9.9.9".into(),
+            installer: file.display().to_string(),
+            sha256: None,
+        };
+        assert!(validate_ready_state(no_digest, trusted).is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// 安装器启动重试（T14d 实测：os error 32 = 文件被占用——杀毒扫描/上次安装进程残留）。
     #[test]
     fn spawn_installer_retries_then_reports_clearly() {
@@ -1247,6 +1652,33 @@ mod tests {
             resolve_download_url("https://evil.example.com/anything.exe", "https://gh-proxy.example.com/").is_err(),
             "镜像不得绕过原始 URL 的 host/路径校验"
         );
+    }
+
+    /// 更新代理：空 = 直连；本机代理是**合法**的（与镜像不同，代理就在用户本机），
+    /// 只拒绝非 http(s) / 缺主机；错误文案不得回显可能含密码的原始串。
+    #[test]
+    fn update_proxy_accepts_local_proxies_and_http_only() {
+        assert!(validate_proxy("").unwrap().is_none(), "空 = 不用代理");
+        assert!(validate_proxy("   ").unwrap().is_none(), "空白同空");
+        for ok in [
+            "http://127.0.0.1:7890",
+            "http://localhost:8080",
+            "http://proxy.example.com:3128",
+            "http://user:pass@proxy.example.com:3128",
+        ] {
+            assert!(validate_proxy(ok).is_ok(), "必须放行：{ok}");
+        }
+        for bad in [
+            "https://proxy.example.com:8443", // ureq 不支持 https 代理 scheme（HTTPS 目标走 http CONNECT）
+            "socks5://127.0.0.1:1080",        // socks 需额外 feature
+            "proxy.example.com:8080",         // 没有 scheme
+            "http://",                        // 没有主机
+            "not a url",
+        ] {
+            let err = validate_proxy(bad).unwrap_err();
+            assert!(!err.contains("pass"), "错误文案不得回显密码: {err}");
+            assert!(validate_proxy(bad).is_err(), "必须拒绝：{bad}");
+        }
 
         // IPv6 地址段判定不得误伤**以 fc/fd 开头的普通域名**——这是 `starts_with("fc")`
         // 那版判定的实际风险（`fcdn.*` / `fdroid-mirror.*` 这类镜像域名会被无故拒绝）。

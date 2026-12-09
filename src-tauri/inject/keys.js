@@ -15,7 +15,7 @@
  *
  * ## 安全边界
  *
- * - 只认白名单里的四个动作（`next` / `prev` / `close` / `new`），别名一律不认；
+ * - 只认白名单里的五个动作（`next` / `prev` / `close` / `new` / `reopen`），别名一律不认；
  * - 任何页面都能写标题，所以**这不构成额外授权**：它能做的只是「切/关/开标签」，
  *   与用户亲手点标签条完全等价，命令本身仍由宿主侧的既有函数执行；
  * - 宿主侧还有一道 120ms 冷却（见 `commands.rs::KEY_COOLDOWN_MS`），连发/刷屏被折成一次；
@@ -25,6 +25,7 @@
  *
  *   Ctrl+T            新标签页（开 fnOS 主页，与标签条「+」同一入口）
  *   Ctrl+W            关闭当前标签页（fnOS 主页标签不可关，宿主会拒绝）
+ *   Ctrl+Shift+T      恢复最近关闭的标签页（宿主维护最多 10 条关闭历史）
  *   Ctrl+Tab          下一个标签页
  *   Ctrl+Shift+Tab    上一个标签页
  *   Esc               退出全屏（只在全屏时生效；不 preventDefault，页面自己的 Esc 保留）
@@ -53,7 +54,7 @@
 
   var KEY_TITLE_PREFIX = 'FNOSKEY:';
   var RELAY_TYPE = 'FNOSKEY_RELAY';
-  var ACTIONS = { next: 1, prev: 1, close: 1, new: 1, 'exit-fullscreen': 1 };
+  var ACTIONS = { next: 1, prev: 1, close: 1, new: 1, reopen: 1, 'exit-fullscreen': 1 };
   var RESTORE_DELAY_MS = 60; // 让 WebView2 至少上报一次改后的标题（同帧两次改动会被合并）
 
   var reportBase = null;
@@ -147,7 +148,7 @@
 
   /**
    * 把按键映射成动作名。只认精确组合，不做「宽松匹配」：
-   * Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab。
+   * Ctrl+T / Ctrl+W / Ctrl+Shift+T / Ctrl+Tab / Ctrl+Shift+Tab。
    *
    * **编辑区的例外只给「会关掉东西」的那两个**：`next` / `prev` 是纯导航，在搜索框里也
    * 应该能用；而 `new` / `close` 在输入框里会让人瞬间丢掉正在填的表单（fnOS 有重命名、
@@ -166,7 +167,10 @@
     if (key === 'Tab') {
       return e.shiftKey ? 'prev' : 'next';      // 导航：编辑区里也放行
     }
-    if (e.shiftKey) return null;                // Ctrl+Shift+字母 不是我们要的
+    if (e.shiftKey) {
+      // Ctrl+Shift+T 恢复关闭的标签：不关闭/改动当前标签，编辑区里也放行。
+      return lower === 't' ? 'reopen' : null;
+    }
     if (lower !== 't' && lower !== 'w') return null;
     if (inEditable(e.target)) return null;      // 会关掉东西的动作不在编辑区里抢键
     return lower === 't' ? 'new' : 'close';

@@ -52,12 +52,18 @@ export const state = {
   section: 'general',
   update: null,
   error: null,
+  /** 配置是否处于「读取失败、控件禁用」状态。 */
+  configError: false,
   /** 主窗口当前文档的 origin（「为当前站点注入」用）；拿不到为 null。 */
   siteOrigin: null,
   /** 完美图标逐项：页面报告的应用列表（`null` = 还没读取/读取失败）。 */
   iconItems: null,
+  /** 完美图标逐项：空态文案（区分「没读过」「确实 0 个」「列表过大」）。 */
+  iconItemsNote: '',
   /** 完美图标逐项：当前选择 `{scale, mask, redraw}`。 */
   iconSelection: null,
+  /** 设置窗本地存储（`local-store.json`）：首次引导的 onboardingDone 等。 */
+  localStore: null,
 };
 
 // ---------- 纯函数（可单测，不碰 DOM） ----------
@@ -134,6 +140,17 @@ export function updateButtons(status) {
   };
 }
 
+/**
+ * 是否还需要继续 350ms 轮询更新状态。
+ *
+ * 只有进行中的三个阶段需要实时进度；`idle` / `upToDate` / `ready` / `error` 都是终态，
+ * 停留在这个分页上没必要每秒调 3 次 IPC（旧实现会一直轮询到切走分页）。
+ */
+export function updatePollingActive(status) {
+  const phase = status && status.phase;
+  return phase === 'checking' || phase === 'downloading' || phase === 'installing';
+}
+
 /** 进度条下方左侧文本（百分比；总量未知时退回「已下载」）。 */
 export function progressText(status) {
   const pct = progressPercent(status);
@@ -168,11 +185,60 @@ function notice(text, isError = false) {
   }, 3200);
 }
 
-/** 采纳一份新配置并整页重绘（显示的值 = 生效的值）。 */
-export function adoptConfig(view) {
+/** 配置读取失败：常驻错误条 + 禁用所有配置控件（不能把 HTML 初始值当真实值）。 */
+function setConfigUnavailable(text) {
+  const doc = dom();
+  state.configError = true;
+  if (!doc) return;
+  const banner = doc.getElementById('configError');
+  const textEl = doc.getElementById('configErrorText');
+  if (textEl) textEl.textContent = text || '读取配置失败，修改已禁用';
+  if (banner) banner.hidden = false;
+  for (const el of doc.querySelectorAll('[data-patch]')) {
+    const kind = el.getAttribute('data-kind');
+    if (kind === 'segmented' || kind === 'color') {
+      for (const b of el.querySelectorAll('button')) b.disabled = true;
+      for (const inp of el.querySelectorAll('input')) inp.disabled = true;
+    } else {
+      el.disabled = true;
+    }
+  }
+}
+
+/** 配置读取成功：隐藏错误条、恢复控件，并按真实配置重画禁用态。 */
+function setConfigAvailable() {
+  const doc = dom();
+  state.configError = false;
+  if (!doc) return;
+  const banner = doc.getElementById('configError');
+  if (banner) banner.hidden = true;
+  for (const el of doc.querySelectorAll('[data-patch]')) {
+    const kind = el.getAttribute('data-kind');
+    if (kind === 'segmented' || kind === 'color') {
+      for (const b of el.querySelectorAll('button')) b.disabled = false;
+      for (const inp of el.querySelectorAll('input')) inp.disabled = false;
+    } else {
+      el.disabled = false;
+    }
+  }
+  renderSiteToggle();
+}
+
+/**
+ * 采纳一份新配置并整页重绘（显示的值 = 生效的值）。
+ *
+ * `opts.rerenderIcons`：配置是从「外部」换掉的（恢复默认 / 重新读取配置）——逐项列表的
+ * 勾选缓存必须跟着重置并重画。普通的 `set_config` 返回值**不要**重画列表：刚勾完的那一行
+ * 会被整表重建，键盘焦点直接丢到 body（这正是 `renderIconItems` 的已知代价）。
+ */
+export function adoptConfig(view, opts = {}) {
   if (!view || typeof view !== 'object') return;
   state.config = view;
+  // 选择缓存跟着配置走；否则「恢复默认」后随手勾一项，`readIconSelection()` 会把旧缓存
+  // 整份写回去，等于把刚恢复的设置又撤销了。
+  state.iconSelection = selectionFromConfig(view.mods);
   renderConfig(view);
+  if (opts.rerenderIcons && state.iconItems) renderIconItems();
 }
 
 /** 把配置值写进所有控件。 */
@@ -187,12 +253,17 @@ export function renderConfig(view) {
       el.setAttribute('aria-checked', value === true ? 'true' : 'false');
     } else if (kind === 'segmented') {
       for (const b of el.querySelectorAll('button[data-value]')) {
-        b.classList.toggle('on', String(value) === b.getAttribute('data-value'));
+        const on = String(value) === b.getAttribute('data-value');
+        b.classList.toggle('on', on);
+        // 读屏用户需要知道当前选的是哪一项（.on 只是视觉态）。
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
       }
     } else if (kind === 'color') {
       const v = typeof value === 'string' ? value.toLowerCase() : '';
       for (const b of el.querySelectorAll('.swatch')) {
-        b.classList.toggle('on', b.getAttribute('data-value').toLowerCase() === v);
+        const on = b.getAttribute('data-value').toLowerCase() === v;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
       }
       const custom = el.querySelector('.swatch-custom');
       if (custom && /^#[0-9a-f]{6}$/i.test(v)) custom.value = v;
@@ -210,6 +281,7 @@ export function renderConfig(view) {
       : '未设置';
   }
   renderSiteToggle();
+  renderNasProfiles();
   // meta 文本（版本 / 路径 / 上游版本）
   const meta = view.meta && typeof view.meta === 'object' ? view.meta : {};
   const text = (id, value) => {
@@ -233,7 +305,11 @@ export function renderUpdate(status) {
   if (!doc) return;
   const s = state.update || {};
   const message = doc.getElementById('updateMessage');
-  if (message) message.textContent = updateHeadline(s);
+  if (message) {
+    const text = updateHeadline(s);
+    // aria-live 区域：文本没变就不要重新赋值（避免读屏每 350ms 重播一次）。
+    if (message.textContent !== text) message.textContent = text;
+  }
 
   const progress = doc.getElementById('updateProgress');
   const fill = doc.getElementById('updateProgressFill');
@@ -243,7 +319,21 @@ export function renderUpdate(status) {
   if (progress) progress.hidden = !downloading;
   if (downloading) {
     const pct = progressPercent(s);
-    if (fill) fill.style.width = `${pct === null ? 100 : pct}%`;
+    const bar = doc.getElementById('updateProgressBar');
+    if (fill) {
+      // 总量未知时不要画成 100% 满条（视觉上像已完成）；用不确定态的一段滑块。
+      if (pct === null) {
+        fill.style.width = '35%';
+        fill.classList.add('indeterminate');
+      } else {
+        fill.style.width = `${pct}%`;
+        fill.classList.remove('indeterminate');
+      }
+    }
+    if (bar) {
+      if (pct === null) bar.removeAttribute('aria-valuenow');
+      else bar.setAttribute('aria-valuenow', String(pct));
+    }
     if (textEl) textEl.textContent = progressText(s);
     if (speedEl) speedEl.textContent = progressSpeed(s);
   }
@@ -255,7 +345,13 @@ export function renderUpdate(status) {
     check.disabled = checkDisabled;
     check.textContent = s.phase === 'installing' ? '安装中…' : '检查更新';
   }
-  if (install) install.hidden = !installVisible;
+  if (install) {
+    install.hidden = !installVisible;
+    // 安装失败后宿主把 phase 置为 error；按钮会重新隐藏，但 `disabled` 是点击时置上的，
+    // 旧实现从不复位——下次下载到 ready 时按钮虽然又出现，却点不动。这里按阶段统一复位。
+    install.disabled = !installVisible;
+    if (installVisible) install.textContent = '立即安装并重启';
+  }
 
   // 没有 digest 的老 release：安装按钮旁必须如实说明（不能只在日志里）
   if (installVisible && s.hasDigest === false && message) {
@@ -277,9 +373,16 @@ export function renderUpdate(status) {
 let pollTimer = null;
 async function refreshUpdate() {
   try {
-    renderUpdate(await api.getUpdateState());
+    const status = await api.getUpdateState();
+    state.error = null;
+    renderUpdate(status);
+    // 终态停表：留在「更新」分页上不应永久每 350ms 调一次 IPC。
+    if (!updatePollingActive(status)) setPolling(false);
   } catch (e) {
     state.error = String((e && e.message) || e);
+    // 读取失败就停表并如实提示：继续 350ms 一次只会把同一条错误刷屏。
+    setPolling(false);
+    notice(`读取更新状态失败：${state.error}`, true);
   }
 }
 
@@ -314,37 +417,105 @@ export function selectSection(id) {
     setPolling(false);
   }
   if (next === 'advanced') {
-    // 上游设置现在是**独立窗口**（`upstream.html`）：离开本页时它可能改过配置，
-    // 回到本页时重取一次即可（其余分页不受影响）。
+    // 配置可能被手改 `config.json` / 恢复默认 / 另一条保存路径换过：回到本页时重取一次，
+    // 顺便重置逐项图标的选择缓存（其余分页不受影响）。
     refreshConfig();
+  }
+}
+
+/**
+ * 设置搜索：命中行保留，空 card / panel 隐藏；清空后恢复当前分页。
+ * 只读 textContent，不碰控件状态。
+ */
+export function applySearch(query) {
+  const doc = dom();
+  if (!doc) return;
+  const content = doc.querySelector('.content');
+  const q = String(query == null ? '' : query).trim();
+  if (!content) return;
+  if (!q) {
+    content.classList.remove('searching');
+    for (const panel of doc.querySelectorAll('.panel')) {
+      panel.hidden = false;
+      panel.classList.toggle('active', panel.getAttribute('data-panel') === state.section);
+    }
+    for (const row of doc.querySelectorAll('.row')) row.hidden = false;
+    for (const card of doc.querySelectorAll('.card')) card.hidden = false;
+    return;
+  }
+  content.classList.add('searching');
+  for (const panel of doc.querySelectorAll('.panel')) {
+    let panelHits = 0;
+    for (const card of panel.querySelectorAll('.card')) {
+      let cardHits = 0;
+      for (const row of card.querySelectorAll('.row')) {
+        const hit = matchesSetting(row.textContent, q);
+        row.hidden = !hit;
+        if (hit) cardHits += 1;
+      }
+      card.hidden = cardHits === 0;
+      panelHits += cardHits;
+    }
+    panel.hidden = panelHits === 0;
   }
 }
 
 async function refreshConfig() {
   try {
-    adoptConfig(await api.getConfig());
+    adoptConfig(await api.getConfig(), { rerenderIcons: true });
+    setConfigAvailable();
+    return true;
   } catch (e) {
-    notice(`读取配置失败：${(e && e.message) || e}`, true);
+    setConfigUnavailable(`读取配置失败：${(e && e.message) || e}。修改已禁用，请重试。`);
+    return false;
   }
 }
 
 async function commit(path, value) {
-  return commitPatch(patchFor(path, value));
+  if (path === 'shell.webviewProxy' && !validWebviewProxy(value)) {
+    notice('页面代理格式不正确：用 http://host:port 或 socks5://host:port（不含路径/账号密码）', true);
+    await refreshConfig();
+    return false;
+  }
+  const ok = await commitPatch(patchFor(path, value));
+  // 证书 / 页面代理是进程级 WebView2 参数，只能在下次启动时生效。
+  if (ok && (
+    path === 'shell.ignoreCertificateErrors'
+    || path === 'shell.webviewProxy'
+    || path === 'shell.globalHotkeyEnabled'
+  )) {
+    notice('已保存，重启程序后生效');
+  }
+  return ok;
 }
 
 /** 多键补丁的提交入口（逐项图标选择、站点白名单要一次写多条键）。 */
 async function commitPatch(patch) {
+  if (!state.config || state.configError) {
+    notice('配置还没有读取成功，无法保存；请先点上方「重试读取」', true);
+    return false;
+  }
+  let res;
   try {
-    const res = await api.setConfig(patch);
-    if (res && res.config) adoptConfig(res.config);
-    if (res && res.needsReload) await api.reloadMain(null);
-    notice('已保存');
-    return true;
+    res = await api.setConfig(patch);
   } catch (e) {
     notice(`保存失败：${(e && e.message) || e}`, true);
     await refreshConfig(); // 回滚到真实值（显示的值 = 生效的值）
     return false;
   }
+  if (res && res.config) adoptConfig(res.config);
+  // 保存与重载是两个错误域：配置已经落盘并被采纳，重载失败不能说成「保存失败」，
+  // 否则用户会反复重试一个已经成功的写入。
+  if (res && res.needsReload) {
+    try {
+      await api.reloadMain(null);
+    } catch (e) {
+      notice(`已保存，但主窗口重载失败：${(e && e.message) || e}（可点托盘「重新加载」）`, true);
+      return true;
+    }
+  }
+  notice('已保存');
+  return true;
 }
 
 // ---------- 通用：「为当前站点注入」（读主窗口当前 origin + enabledOrigins） ----------
@@ -381,6 +552,71 @@ export function toggleOrigin(origins, origin, on) {
   return on ? [...without, o] : without;
 }
 
+/**
+ * 首次引导是否展示：全新安装（`meta.firstRun`）且本地存储还没记过 `onboardingDone`。
+ * 纯函数，供单测与启动路径共用。
+ */
+export function shouldShowWelcome(meta, localStore) {
+  const done = localStore && typeof localStore === 'object'
+    ? String(localStore.onboardingDone || '')
+    : '';
+  return !!(meta && meta.firstRun) && done !== 'true';
+}
+
+/** 设置搜索：空白查询匹配一切；否则大小写不敏感子串。 */
+export function matchesSetting(text, query) {
+  const q = String(query == null ? '' : query).trim().toLowerCase();
+  if (!q) return true;
+  return String(text == null ? '' : text).toLowerCase().includes(q);
+}
+
+/** 地址簿比较键：规范化 URL（解析失败退回 trim 原文）。 */
+export function nasProfileKey(raw) {
+  return normalizeNasUrl(raw) || String(raw == null ? '' : raw).trim();
+}
+
+/** NAS 地址簿的默认名称：URL 的 host（解析失败给空串）。 */
+export function nasProfileNameFromUrl(raw) {
+  try {
+    return new URL(String(raw || '').trim()).hostname || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+/** 页面代理的客户端预检（与 Rust `validate_webview_proxy` 同一约束；空串合法）。 */
+export function validWebviewProxy(raw) {
+  const p = String(raw == null ? '' : raw).trim();
+  if (!p) return true;
+  if (/\s/.test(p)) return false;
+  try {
+    const u = new URL(p);
+    if (!['http:', 'https:', 'socks5:'].includes(u.protocol)) return false;
+    if (!u.hostname) return false;
+    if (u.username || u.password) return false;
+    if (u.pathname !== '/' && u.pathname !== '') return false;
+    if (u.search || u.hash) return false;
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * 首次引导里的 NAS 地址：只接受绝对 http(s) 且带主机名；返回规范化后的 URL（失败 `null`）。
+ * 与 Rust 的 `config::parse_web_url` 同一语义（不做「补 http://」之类的猜测）。
+ */
+export function normalizeNasUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (!u.hostname) return null;
+    return u.toString();
+  } catch (e) {
+    return null;
+  }
+}
+
 /** `https://x/` → `https://x`（解析失败给空串；与 Rust `Url::origin()` 同一形状）。 */
 export function originOf(raw) {
   try {
@@ -400,6 +636,135 @@ export function originOf(raw) {
 export function configForcedOrigins(config) {
   const shell = (config && config.shell) || {};
   return [originOf(shell.nasUrl), originOf(shell.homeUrl)].filter(Boolean);
+}
+
+// ---------- 通用：NAS 地址簿 ----------
+
+function currentNasProfiles() {
+  const list = state.config && state.config.shell && state.config.shell.nasProfiles;
+  return Array.isArray(list)
+    ? list.filter((p) => p && typeof p === 'object' && typeof p.url === 'string' && p.url)
+    : [];
+}
+
+async function saveNasProfiles(profiles) {
+  const res = await api.setConfig({ shell: { nasProfiles: profiles } });
+  if (res && res.config) adoptConfig(res.config);
+  renderNasProfiles();
+}
+
+/** 把地址簿画进设置页（名称/URL 全部用 textContent，不拼 HTML）。 */
+export function renderNasProfiles() {
+  const doc = dom();
+  const list = doc && doc.getElementById('nasProfileList');
+  if (!list) return;
+  list.textContent = '';
+  const profiles = currentNasProfiles();
+  if (!profiles.length) {
+    const empty = doc.createElement('div');
+    empty.className = 'items-empty';
+    empty.textContent = '还没有保存的 NAS 地址。把「桌面地址」填好后点「保存当前地址」。';
+    list.appendChild(empty);
+    return;
+  }
+  const activeKey = nasProfileKey(state.config && state.config.shell && state.config.shell.nasUrl);
+  profiles.forEach((profile, index) => {
+    const isActive = nasProfileKey(profile.url) === activeKey;
+    const row = doc.createElement('div');
+    row.className = 'nas-profile-item' + (isActive ? ' active' : '');
+
+    const main = doc.createElement('div');
+    main.className = 'nas-profile-main';
+    const name = doc.createElement('div');
+    name.className = 'nas-profile-name';
+    name.textContent = profile.name || nasProfileNameFromUrl(profile.url) || 'NAS';
+    const url = doc.createElement('div');
+    url.className = 'nas-profile-url';
+    url.textContent = profile.url;
+    url.title = profile.url;
+    main.appendChild(name);
+    main.appendChild(url);
+    row.appendChild(main);
+
+    const controls = doc.createElement('div');
+    controls.className = 'row-control';
+    const switchBtn = doc.createElement('button');
+    switchBtn.className = 'btn';
+    switchBtn.type = 'button';
+    switchBtn.textContent = isActive ? '当前' : '切换';
+    switchBtn.disabled = isActive;
+    switchBtn.addEventListener('click', () => { switchNasProfile(index); });
+    const del = doc.createElement('button');
+    del.className = 'btn danger';
+    del.type = 'button';
+    del.textContent = '删除';
+    del.addEventListener('click', () => { removeNasProfile(index); });
+    controls.appendChild(switchBtn);
+    controls.appendChild(del);
+    row.appendChild(controls);
+    list.appendChild(row);
+  });
+}
+
+async function switchNasProfile(index) {
+  const profiles = currentNasProfiles();
+  const profile = profiles[index];
+  if (!profile) return;
+  const activeKey = nasProfileKey(state.config && state.config.shell && state.config.shell.nasUrl);
+  if (nasProfileKey(profile.url) === activeKey) return;
+  const ok = await commitPatch({ shell: { nasUrl: profile.url } });
+  if (ok) {
+    notice(`已切换到 ${profile.name || nasProfileNameFromUrl(profile.url)}`);
+    renderNasProfiles();
+  }
+}
+
+async function removeNasProfile(index) {
+  const profiles = currentNasProfiles();
+  if (!profiles[index]) return;
+  profiles.splice(index, 1);
+  await saveNasProfiles(profiles);
+}
+
+async function addNasProfile() {
+  const doc = dom();
+  if (!doc) return;
+  const nameInput = doc.getElementById('nasProfileName');
+  const urlInput = doc.getElementById('nasProfileUrl');
+  const url = normalizeNasUrl(urlInput && urlInput.value);
+  if (!url) {
+    notice('请输入完整的 http(s) NAS 地址', true);
+    if (urlInput) urlInput.focus();
+    return;
+  }
+  const profiles = currentNasProfiles();
+  if (profiles.some((p) => nasProfileKey(p.url) === nasProfileKey(url))) {
+    notice('这个地址已经在地址簿里了', true);
+    return;
+  }
+  const name = String((nameInput && nameInput.value) || '').trim().slice(0, 32)
+    || nasProfileNameFromUrl(url);
+  profiles.push({ name, url });
+  await saveNasProfiles(profiles);
+  if (nameInput) nameInput.value = '';
+  if (urlInput) urlInput.value = '';
+  notice('已添加到 NAS 地址簿');
+}
+
+async function saveCurrentNasProfile() {
+  const url = normalizeNasUrl(state.config && state.config.shell && state.config.shell.nasUrl);
+  if (!url) {
+    notice('当前「桌面地址」还是空的，请先填写', true);
+    return;
+  }
+  const profiles = currentNasProfiles();
+  if (profiles.some((p) => nasProfileKey(p.url) === nasProfileKey(url))) {
+    notice('当前地址已经在地址簿里了');
+    return;
+  }
+  profiles.push({ name: nasProfileNameFromUrl(url), url });
+  await saveNasProfiles(profiles);
+  notice('已保存当前 NAS 地址');
 }
 
 function renderSiteToggle() {
@@ -444,6 +809,25 @@ function readIconSelection() {
   return state.iconSelection;
 }
 
+/**
+ * 整表重建后把键盘焦点还给刚才操作的控件（否则每勾一项焦点都掉回 body，
+ * 键盘用户要重新 Tab 穿过整页）。
+ */
+function refocusIconControl(key, selector) {
+  const doc = dom();
+  if (!doc) return;
+  const list = doc.getElementById('iconItemsList');
+  if (!list || typeof list.querySelectorAll !== 'function') return;
+  const rows = list.querySelectorAll('.item-row');
+  for (const row of rows) {
+    if (row.dataset && row.dataset.key === key) {
+      const target = typeof row.querySelector === 'function' ? row.querySelector(selector) : null;
+      if (target && typeof target.focus === 'function') target.focus();
+      return;
+    }
+  }
+}
+
 /** 把应用列表画进 #iconItemsList（页面可控文本只用 textContent）。 */
 export function renderIconItems() {
   const doc = dom();
@@ -456,13 +840,16 @@ export function renderIconItems() {
   if (state.iconItems.length === 0) {
     const empty = doc.createElement('div');
     empty.className = 'items-empty';
-    empty.textContent = '没有读到应用。先打开一次启动台，再点「读取应用列表」。';
+    // 空态原因由 loadIconItems 写入：读不到 / 确实 0 个 / 列表过大，三者的提示不能一样。
+    empty.textContent = state.iconItemsNote
+      || '没有读到应用。先打开一次启动台，再点「读取应用列表」。';
     list.appendChild(empty);
     return;
   }
   for (const item of state.iconItems) {
     const row = doc.createElement('div');
     row.className = 'item-row';
+    row.dataset.key = item.key;
 
     const main = doc.createElement('div');
     main.className = 'item-title';
@@ -480,13 +867,14 @@ export function renderIconItems() {
     controls.className = 'item-controls';
 
     const scale = doc.createElement('label');
-    scale.className = 'check';
+    scale.className = 'check item-scale';
     const scaleInput = doc.createElement('input');
     scaleInput.type = 'checkbox';
     scaleInput.checked = sel.scale.includes(item.key);
     scaleInput.addEventListener('change', () => {
       state.iconSelection = applyIconSelection(readIconSelection(), item.key, { scale: scaleInput.checked });
       renderIconItems();
+      refocusIconControl(item.key, '.item-scale input');
       commitPatch(selectionPatch(state.iconSelection));
     });
     scale.appendChild(scaleInput);
@@ -494,13 +882,14 @@ export function renderIconItems() {
     controls.appendChild(scale);
 
     const mask = doc.createElement('label');
-    mask.className = 'check';
+    mask.className = 'check item-mask';
     const maskInput = doc.createElement('input');
     maskInput.type = 'checkbox';
     maskInput.checked = sel.mask.includes(item.key);
     maskInput.addEventListener('change', () => {
       state.iconSelection = applyIconSelection(readIconSelection(), item.key, { mask: maskInput.checked });
       renderIconItems();
+      refocusIconControl(item.key, '.item-mask input');
       commitPatch(selectionPatch(state.iconSelection));
     });
     mask.appendChild(maskInput);
@@ -508,7 +897,7 @@ export function renderIconItems() {
     controls.appendChild(mask);
 
     const select = doc.createElement('select');
-    select.className = 'select-sm';
+    select.className = 'select-sm item-redraw';
     select.setAttribute('aria-label', `重绘图标：${item.title || item.key}`);
     const none = doc.createElement('option');
     none.value = '';
@@ -524,6 +913,7 @@ export function renderIconItems() {
     select.addEventListener('change', () => {
       state.iconSelection = applyIconSelection(readIconSelection(), item.key, { redraw: select.value });
       renderIconItems();
+      refocusIconControl(item.key, '.item-redraw');
       commitPatch(selectionPatch(state.iconSelection));
     });
     controls.appendChild(select);
@@ -568,18 +958,22 @@ export async function loadIconItems(deps = {}) {
       const payload = slots.appItems.payload || {};
       const count = Number(payload.itemCount) || 0;
       state.iconItems = [];
-      if (hint) hint.textContent = `应用太多（${count} 个），逐项列表超出上报预算；请减少启动台应用，或直接手改 config.json 的 launchpadIconRedrawMap。`;
+      state.iconItemsNote = `应用太多（${count} 个），逐项列表超出上报预算；请减少启动台应用，或直接手改 config.json 的 launchpadIconRedrawMap。`;
+      if (hint) hint.textContent = state.iconItemsNote;
       renderIconItems();
       return state.iconItems;
     }
     const items = appItemsFromReport(slots.appItems);
     if (items && items.length >= 0) {
       state.iconItems = items;
+      state.iconItemsNote = items.length
+        ? ''
+        : '页面回报了 0 个应用（启动台为空？）。';
       state.iconSelection = selectionFromConfig(state.config && state.config.mods);
       if (hint) {
         hint.textContent = items.length
-          ? `共 ${items.length} 个应用；勾选后立即生效。`
-          : '页面回报了 0 个应用（启动台为空？）。';
+          ? `共 ${items.length} 个应用；勾选后立即生效（需先开启上方「完美图标」）。`
+          : state.iconItemsNote;
       }
       renderIconItems();
       return state.iconItems;
@@ -601,6 +995,14 @@ export function stripDataUrl(dataUrl) {
 
 async function importWallpaperFile(file) {
   if (!file) return;
+  // 先卡大小：FileReader 会把任意大文件整份读进内存并 base64 化（≈1.37 倍），
+  // 宿主的检查发生在 IPC 收到全部数据之后——几十 MB 的照片会让设置窗先卡一下才收到
+  // 「超过上限」。上限值由宿主随 `get_config` 的 meta 下发（唯一来源是 Rust 常量）。
+  const maxBytes = Number(state.config && state.config.meta && state.config.meta.maxWallpaperBytes);
+  if (maxBytes > 0 && Number(file.size) > maxBytes) {
+    notice(`图片超过 ${Math.round(maxBytes / 1024 / 1024)} MiB 上限`, true);
+    return;
+  }
   try {
     const dataUrl = await new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -650,14 +1052,24 @@ function bindControls() {
       el.addEventListener('click', (ev) => {
         const btn = ev.target.closest('button[data-value]');
         if (!btn) return;
-        for (const b of el.querySelectorAll('button[data-value]')) b.classList.remove('on');
+        for (const b of el.querySelectorAll('button[data-value]')) {
+          b.classList.remove('on');
+          b.setAttribute('aria-pressed', 'false');
+        }
         btn.classList.add('on');
+        btn.setAttribute('aria-pressed', 'true');
         commit(path, btn.getAttribute('data-value'));
       });
     } else if (kind === 'color') {
       el.addEventListener('click', (ev) => {
         const btn = ev.target.closest('.swatch');
         if (!btn) return;
+        for (const b of el.querySelectorAll('.swatch')) {
+          b.classList.remove('on');
+          b.setAttribute('aria-pressed', 'false');
+        }
+        btn.classList.add('on');
+        btn.setAttribute('aria-pressed', 'true');
         commit(path, btn.getAttribute('data-value'));
       });
       const custom = el.querySelector('.swatch-custom');
@@ -692,8 +1104,13 @@ function bindActions() {
       const action = el.getAttribute('data-action');
       try {
         if (action === 'open-config-dir') await api.openConfigDir();
+        else if (action === 'open-log') await api.openLog();
+        else if (action === 'restart-app') await api.restartApp();
+        else if (action === 'export-diagnostics') {
+          const path = await api.exportDiagnostics();
+          notice(`诊断信息已导出：${path}`);
+        }
         else if (action === 'open-repo') await api.openUrl(UPSTREAM_REPO_URL);
-        else if (action === 'open-upstream-settings') await api.openUpstreamSettings();
       } catch (e) {
         notice(`操作失败：${(e && e.message) || e}`, true);
       }
@@ -724,6 +1141,37 @@ function bindActions() {
       } catch (e) {
         install.disabled = false;
         notice(`安装失败：${(e && e.message) || e}`, true);
+      }
+    });
+  }
+
+  // 分区「恢复默认」：两次点击确认（与底部「恢复默认」同一交互语义）。
+  for (const el of doc.querySelectorAll('[data-reset-scope]')) {
+    let armed = false;
+    let timer = null;
+    const disarm = () => {
+      armed = false;
+      el.classList.remove('armed');
+      el.textContent = el.dataset.label || '恢复本页默认';
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    };
+    el.dataset.label = el.textContent;
+    el.addEventListener('click', async () => {
+      if (!armed) {
+        armed = true;
+        el.classList.add('armed');
+        el.textContent = '再次点击确认';
+        timer = setTimeout(disarm, 4000);
+        return;
+      }
+      disarm();
+      try {
+        const view = await api.resetConfig(el.getAttribute('data-reset-scope'));
+        adoptConfig(view, { rerenderIcons: true });
+        notice('已恢复本页默认设置');
+      } catch (e) {
+        notice(`恢复默认失败：${(e && e.message) || e}`, true);
       }
     });
   }
@@ -763,7 +1211,7 @@ function bindActions() {
       try {
         // `reset_config` 自己会在载荷变化时重建主窗口（与 `set_config` 的
         // `needsReload` 语义不同），这里不再额外调 `reload_main`。
-        adoptConfig(await api.resetConfig('all'));
+        adoptConfig(await api.resetConfig('all'), { rerenderIcons: true });
         notice('已恢复默认设置');
       } catch (e) {
         notice(`恢复默认失败：${(e && e.message) || e}`, true);
@@ -803,19 +1251,167 @@ function bindActions() {
   if (clear) clear.addEventListener('click', () => { clearWallpaper(); });
 }
 
-/** 启动：取配置 → 渲染 → 绑事件 → 挂分页切换；「更新」分页只在可见时轮询。 */
+/** 首次引导：标记已引导（本地存储），隐藏欢迎层。 */
+async function dismissWelcome() {
+  const doc = dom();
+  const layer = doc && doc.getElementById('welcome');
+  if (layer) layer.hidden = true;
+  try {
+    const store = await api.setLocalStore({ onboardingDone: 'true' });
+    state.localStore = store && typeof store === 'object' ? store : state.localStore;
+  } catch (e) {
+    // 本地存储写失败不阻断：下次启动 firstRun 已经是 false（config.json 已存在），
+    // 欢迎层不会再弹。
+  }
+}
+
+/** 连接测试的共用按钮状态与结果提示。 */
+async function runConnectionTest(button, rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!url) {
+    notice('请先填写 NAS 地址', true);
+    return;
+  }
+  const oldText = button ? button.textContent : '';
+  if (button) {
+    button.disabled = true;
+    button.textContent = '测试中…';
+  }
+  try {
+    const res = await api.testConnection(url);
+    if (res && res.ok) {
+      notice(`连接成功：${res.message}（${res.latencyMs} ms）`);
+    } else {
+      notice(`连接失败（${(res && res.stage) || '未知'}）：${(res && res.message) || '未知错误'}`, true);
+    }
+  } catch (e) {
+    notice(`测试失败：${(e && e.message) || e}`, true);
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = oldText;
+    }
+  }
+}
+
+function bindWelcome() {
+  const doc = dom();
+  if (!doc) return;
+  const layer = doc.getElementById('welcome');
+  if (!layer) return;
+  const input = doc.getElementById('welcomeNasUrl');
+  const save = doc.getElementById('welcomeSave');
+  const portal = doc.getElementById('welcomePortal');
+  const test = doc.getElementById('welcomeTest');
+  if (portal) portal.addEventListener('click', () => { dismissWelcome(); });
+  if (test) {
+    test.addEventListener('click', () => runConnectionTest(test, input && input.value));
+  }
+  if (save) {
+    save.addEventListener('click', async () => {
+      const url = normalizeNasUrl(input && input.value);
+      if (!url) {
+        notice('请输入完整的 http(s) NAS 地址，例如 https://192.168.1.10:5666', true);
+        if (input) input.focus();
+        return;
+      }
+      save.disabled = true;
+      let res;
+      try {
+        res = await api.setConfig({ shell: { nasUrl: url } });
+      } catch (e) {
+        save.disabled = false;
+        notice(`保存失败：${(e && e.message) || e}`, true);
+        return;
+      }
+      if (res && res.config) adoptConfig(res.config);
+      await dismissWelcome();
+      if (res && res.needsReload) {
+        try {
+          await api.reloadMain(null);
+        } catch (e) {
+          notice(`已保存，但主窗口重载失败：${(e && e.message) || e}（可点托盘「重新加载」）`, true);
+          save.disabled = false;
+          return;
+        }
+      }
+      notice('已保存 NAS 地址，正在加载桌面…');
+    });
+    if (input) {
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') save.click();
+      });
+    }
+  }
+}
+
+/** 启动：取配置 + 本地状态 → 渲染 → 绑事件 → 首次引导；「更新」分页只在可见时轮询。 */
 export async function boot() {
   const doc = dom();
   if (!doc) return;
   try {
     adoptConfig(await api.getConfig());
+    setConfigAvailable();
   } catch (e) {
-    notice(`读取配置失败：${(e && e.message) || e}`, true);
+    setConfigUnavailable(`读取配置失败：${(e && e.message) || e}。修改已禁用，请重试。`);
+  }
+  try {
+    state.localStore = await api.getLocalStore();
+  } catch (e) {
+    state.localStore = null;
   }
   bindControls();
   bindActions();
+  bindWelcome();
+  const nasTest = doc.getElementById('nasUrlTest');
+  if (nasTest) {
+    nasTest.addEventListener('click', () => {
+      const input = doc.querySelector('[data-patch="shell.nasUrl"]');
+      runConnectionTest(nasTest, input && input.value);
+    });
+  }
+  const profileAdd = doc.getElementById('nasProfileAdd');
+  if (profileAdd) profileAdd.addEventListener('click', () => { addNasProfile(); });
+  const profileSaveCurrent = doc.getElementById('nasProfileSaveCurrent');
+  if (profileSaveCurrent) {
+    profileSaveCurrent.addEventListener('click', () => { saveCurrentNasProfile(); });
+  }
+  const profileUrl = doc.getElementById('nasProfileUrl');
+  if (profileUrl) {
+    profileUrl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); addNasProfile(); }
+    });
+  }
+  const configRetry = doc.getElementById('configErrorRetry');
+  if (configRetry) {
+    configRetry.addEventListener('click', async () => {
+      configRetry.disabled = true;
+      await refreshConfig();
+      configRetry.disabled = false;
+    });
+  }
+  if (shouldShowWelcome(state.config && state.config.meta, state.localStore)) {
+    const layer = doc.getElementById('welcome');
+    if (layer) {
+      layer.hidden = false;
+      const input = doc.getElementById('welcomeNasUrl');
+      if (input) {
+        input.value = (state.config && state.config.shell && state.config.shell.nasUrl) || '';
+        input.focus();
+      }
+    }
+  }
+  const search = doc.getElementById('settingsSearch');
+  if (search) {
+    search.addEventListener('input', () => applySearch(search.value));
+    search.addEventListener('search', () => applySearch(search.value));
+  }
   for (const item of doc.querySelectorAll('.nav-item')) {
-    item.addEventListener('click', () => selectSection(item.getAttribute('data-section')));
+    item.addEventListener('click', () => {
+      if (search) search.value = '';
+      applySearch('');
+      selectSection(item.getAttribute('data-section'));
+    });
   }
   await refreshSiteState();
   await refreshUpdate();

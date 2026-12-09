@@ -22,8 +22,11 @@
   <div class="bar-sep" aria-hidden="true"></div>
   <button id="newTab" class="new-tab" data-action="tab-new" title="新建标签页">+</button>
   <div class="drag-fill" data-tauri-drag-region></div>
+  <button id="updateBadge" class="update-badge" hidden title="有新版本">新版本</button>
   <div id="controls" class="controls"></div>
 </div>
+<!-- 短提示：命令失败 / 原生菜单动作结果。高度受 32px 栏限制，固定单行。 -->
+<div id="tabToast" class="tab-toast" hidden role="status" aria-live="polite"></div>
 <script src="titlebar.js"></script>
 </body>
 </html>

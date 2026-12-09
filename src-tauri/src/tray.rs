@@ -60,6 +60,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             "settings" => crate::commands::open_settings(app),
             "quit" => {
                 crate::commands::save_window_geom(app);
+                crate::commands::save_tab_session(app);
                 crate::commands::restore_taskbar(); // 全屏中退出时不能让任务栏一直消失
                 app.exit(0);
             }
@@ -93,6 +94,15 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+    }
+}
+
+/// 更新状态变化时更新托盘 tooltip（托盘没有徽标/气泡 API，这是最低成本的常驻提示）。
+///
+/// 只在**阶段变化**时调用（下载进度 120ms 一次，不该刷 tooltip）。
+pub fn set_update_tooltip<R: Runtime>(app: &AppHandle<R>, text: &str) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(text));
     }
 }
 

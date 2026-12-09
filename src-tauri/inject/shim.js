@@ -435,6 +435,10 @@
   // 宿主（Rust）通过 webview.eval 调用：__FNOS_APPLY_CONFIG__({mods:{...}, local:{...}, shell:{...}})
   W.__FNOS_APPLY_CONFIG__ = function (patch) {
     patch = patch || {};
+    // 宿主每次 set_config 都会把**整段 mods** 推下来（不只是改动的键）；这里记下真正变了的键，
+    // 后面决定要不要重新请求应用项列表时只认完美图标那几条——否则用户在设置里改任意一项
+    // （品牌色、自定义 CSS 失焦……）都会重启一轮 10×6s 的页面探测。
+    var changedKeys = Object.create(null);
     var pairs = [['sync', syncStore, patch.mods], ['local', localStore, patch.local]];
     for (var p = 0; p < pairs.length; p++) {
       var area = pairs[p][0], store = pairs[p][1], next = pairs[p][2];
@@ -446,6 +450,7 @@
         if (JSON.stringify(oldValue) === JSON.stringify(newValue)) continue;
         changes[k] = { oldValue: oldValue, newValue: newValue };
         store[k] = newValue;
+        changedKeys[k] = 1;
       }
       dispatch(area, changes);
     }
@@ -459,9 +464,18 @@
     if (patch.shell && typeof W.__FNOS_APPLY_SHELL__ === 'function') {
       try { W.__FNOS_APPLY_SHELL__(patch.shell); } catch (e) { /* 壳功能异常不影响上游配置 */ }
     }
-    // 完美图标刚被配置（开关打开 / 选了应用）→ 立刻要一次应用项列表（T14c 修复轮 22）。
-    // 否则用户在设置里打开开关后，页面要等到下次加载才会上报，逐项列表一直空着。
-    if (patch.mods && perfectIconConfigured()) requestAppItems();
+    // 完美图标刚被配置（开关打开 / 选了应用 / 改了重绘映射）→ 立刻要一次应用项列表
+    // （T14c 修复轮 22）。否则用户在设置里打开开关后，页面要等到下次加载才会上报，
+    // 逐项列表一直空着。只认这五个键：整段 mods 每次保存都会被推下来。
+    if (
+      changedKeys.launchpadIconScaleEnabled
+      || changedKeys.launchpadIconMaskOnlyKeys
+      || changedKeys.launchpadIconRedrawKeys
+      || changedKeys.launchpadIconRedrawMap
+      || changedKeys.launchpadIconScaleSelectedKeys
+    ) {
+      if (perfectIconConfigured()) requestAppItems();
+    }
   };
 
   W.chrome = W.chrome || {};
@@ -586,15 +600,17 @@
   /** 同一份文档里，本轮重试是否还在跑（避免宿主反复触发时叠出多层循环）。 */
   var appItemsLoopRunning = false;
   /**
-   * 同一份文档里最多被外部（宿主的 `request_app_items` 命令）触发几次（T14b）。
+   * 外部（宿主的 `request_app_items` 命令）触发的最小间隔（T14b / 修复：原先是「每份文档
+   * 终身 3 次」）。
    *
-   * 为什么要数：`window.__FNOS_REQUEST_APP_ITEMS__` 落在**页面自己的 JS 世界**里（初始化
-   * 脚本的必然结果），页面理论上可以自己反复调它——那只会让我们多发几条
-   * `chrome.runtime.sendMessage` 探测，没有新的权限，但没必要给它一个「无限重试」的把手。
-   * 上限 3 次足够覆盖「用户切回设置窗时列表还没就绪」的真实动线。
+   * 为什么要限：`window.__FNOS_REQUEST_APP_ITEMS__` 落在页面自己的 JS 世界里，页面理论上
+   * 可以反复调它——那只会多发几条 `chrome.runtime.sendMessage` 探测，没有新权限。
+   * 但**终身额度**会让设置页的「读取应用列表」按钮在第 4 次点击后永久失效（哪怕前三次
+   * 都成功），而宿主的 `eval` 是单向的、拿不到这个 `false`，UI 只能一直提示「再点一次」。
+   * 改成速率限制：正常点击（≥1 秒一次）永远可用，刷屏仍然被挡住。
    */
-  var APP_ITEMS_MANUAL_LIMIT = 3;
-  var appItemsManualCalls = 0;
+  var APP_ITEMS_MANUAL_MIN_MS = 1000;
+  var lastAppItemsManualAt = 0;
 
   function perfectIconConfigured() {
     var mods = SHELL.mods || {};
@@ -653,22 +669,20 @@
    * 探测**暴露出来（不是新逻辑、不是新权限）：宿主调它 → 页面**当场**再问上游一次 →
    * 应答照旧经标题通道回报。
    *
-   * 仍然是「只发请求、不改页面」；仍是同一个有限次的上限（[`APP_ITEMS_MANUAL_LIMIT`]）。
+   * 仍然是「只发请求、不改页面」；限速见 [`APP_ITEMS_MANUAL_MIN_MS`]。
    *
-   * **额度按「真的送出的请求」计**（fix round 1 / Minor 5）：旧实现先把 `appItemsManualCalls`
-   * 加一再看结果，于是「完美图标没配 / 桥不在 / `sendMessage` 抛了」这些**什么都没做**的调用
-   * 也照样吃掉一次额度——设置窗那句「先打开启动台再试」在一次交互里就再也兑现不了
-   * （3 次额度被空转耗尽，而用户什么都没改）。现在只有 `askForAppItemsNow()` 真的把请求交给
-   * 页面（返回 `true`）才计数，并把「这次到底有没有送出去」如实返回给调用方。
+   * 只有 `askForAppItemsNow()` 真的把请求交给页面（返回 `true`）才更新「上次请求时间」，
+   * 并把「这次到底有没有送出去」如实返回给调用方；没送出去的调用不占用下一次机会。
    *
    * 返回值 `eval` 取不到（`WebviewWindow::eval` 是单向的），但它对**页面自己**的调用者
    * （以及 `tests/shim.test.mjs`）是可读的事实，也是这条钩子唯一诚实的结算方式。
    */
   W.__FNOS_REQUEST_APP_ITEMS__ = function () {
-    if (appItemsManualCalls >= APP_ITEMS_MANUAL_LIMIT) return false;
+    var now = Date.now();
+    if (now - lastAppItemsManualAt < APP_ITEMS_MANUAL_MIN_MS) return false;
     // force = true：设置窗开着、用户正在配完美图标——「还没配置过」不能成为拒绝上报的理由
     if (!askForAppItemsNow(true)) return false;
-    appItemsManualCalls += 1;
+    lastAppItemsManualAt = now;
     return true;
   };
 

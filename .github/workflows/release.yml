@@ -14,7 +14,7 @@
 # **一起**改成新版本 → commit → `git tag vX.Y.Z && git push origin master vX.Y.Z`。
 # tag 必须是严格三段数字（updater 只解析这种形状）；CI 会强制校验四者一致。
 # Release 先以 draft 创建，安装包资产校验通过（存在 + 带 sha256 digest）后才自动 publish。
-# 托盘「检查更新」读的就是这个 Release（api.github.com/.../releases/latest）。
+# 设置 → 更新「检查更新」读的就是这个 Release（api.github.com/.../releases/latest）。
 name: build-and-release
 
 on:
@@ -98,6 +98,32 @@ jobs:
           if ($pkg -ne $conf) { throw "package.json ($pkg) != tauri.conf.json ($conf)" }
           if ($tag -ne "v$conf") { throw "tag ($tag) != 版本 (v$conf)" }
 
+      # GitHub 的 /releases/latest 是「最近创建/发布」而不是「版本号最大」。如果补发一个
+      # 旧版本，它可能变成 latest，所有客户端都会显示「已是最新」并静默卡死。发布前拒绝
+      # 低于当前 latest 的 tag（首个 release 不存在时放行）。
+      - name: Reject publishing an older version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $latest = gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>$null
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($latest)) {
+            Write-Host "no published release yet; allow first release"
+            exit 0
+          }
+          if ($latest -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+$') {
+            Write-Host "latest tag '$latest' is not strict semver; skip comparison"
+            exit 0
+          }
+          $new = [version]($tag.TrimStart('v'))
+          $old = [version]($latest.TrimStart('v'))
+          if ($new -le $old) {
+            throw "tag $tag 不高于当前 latest $latest；补发旧版本会让 /releases/latest 倒退。请先提升版本号。"
+          }
+          Write-Host "version gate ok: $tag > $latest"
+
       # lockfile 一致性：构建开始前就失败，而不是让依赖解析悄悄漂移。
       - name: Verify lockfile is up to date
         working-directory: src-tauri
@@ -107,11 +133,16 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 可选 Authenticode 签名：在仓库 Secrets 里配置 base64 PFX 后，
+          # src-tauri/scripts/sign-windows.ps1 会给 app exe 与安装包签名；
+          # 未配置时脚本跳过签名（开发构建不受影响）。
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           # 标签推送 → 用 tag 名建 Release 并上传安装包；分支推送 → 空串 = 只构建
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           releaseName: 'fnOS Desktop ${{ github.ref_name }}'
-          releaseBody: '下载 fnOS_*_x64-setup.exe 双击安装（per-user，不需要管理员）。本壳会通过托盘「检查更新」提示新版本。'
+          releaseBody: '下载 fnOS_*_x64-setup.exe 双击安装（per-user，不需要管理员）。本壳会通过「设置 → 更新 → 检查更新」提示并自动下载新版本。'
           # 先建 **draft**：上传/校验通过后才在下一步发布。否则上传失败会在
           # /releases/latest 留下一个没有安装包的公开 release，所有用户检查更新都报错。
           releaseDraft: true

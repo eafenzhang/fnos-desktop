@@ -1,9 +1,11 @@
 // R9：release 不带多余的控制台窗口；debug 保留控制台以便看日志
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod base64;
 mod commands;
 mod config;
+mod hotkey;
 mod injector;
 // P0-1：release 下没有控制台（R9），所有 `[fnos]` 日志经 `logfile::flog!` 同时落盘到
 // `config_dir()/app.log`。此前安装版的所有日志都掉进无底洞，白屏/加载失败/更新失败
@@ -23,32 +25,98 @@ use tauri::Manager;
 pub const MAIN_WINDOW: &str = "main";
 
 fn main() {
+    // 登录自启（`autostart.rs` 写的 Run 值）带 `--minimized`；用户也可在设置里选
+    // 「启动时最小化」。窗口照常建、页面照常加载，但不显示——托盘是唯一入口。
+    let launch_args: Vec<String> = std::env::args().collect();
+
+    // 证书 / 页面代理必须作为**进程级** WebView2 参数，在任何 Webview 创建之前设置：
+    // 逐 Webview 传会让 WebView2 环境选项不一致而启动失败（实测 HRESULT 0x8007139F）。
+    // 这里先轻量读一次配置；setup 里仍走正常的 load_config（报告/只读保护不变）。
+    let startup_cfg = config::Config::load_with_report(&config::Config::config_path()).0;
+    commands::install_webview_browser_args(&startup_cfg);
+
+    // 登录自启（--minimized）或用户设置「启动时最小化」：窗口照常建、页面照常加载，
+    // 但不显示——托盘是唯一入口。
+    let start_minimized = autostart::wants_minimized(launch_args.iter())
+        || startup_cfg.shell.start_minimized;
+
     let result = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        // 标签右键菜单：原生菜单的选中回调（id 由 commands::open_tab_menu 生成）。
+        .on_menu_event(|app, event| {
+            commands::on_tab_menu_event(app, event.id().as_ref());
+        })
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // 已经有一个实例在跑时，第二个实例只负责把主窗口叫到前台。
+            // 例外：第二个实例是「登录自启」拉起的（带 --minimized）——这时用户并没有
+            // 主动要看窗口，不该把已经收在托盘里的主窗口弹出来。
+            if autostart::wants_minimized(argv.iter()) {
+                return;
+            }
             if let Some(w) = app.get_window(MAIN_WINDOW) {
                 let _ = w.show();
                 let _ = w.unminimize();
                 let _ = w.set_focus();
             }
         }))
-        .setup(|app| {
+        .setup(move |app| {
+            // 启动现场第一行：版本 + 启动形态（排障时先确认「装的是哪一版」）。
+            logfile::flog!(
+                "[fnos] fnOS Desktop v{} 启动（pid {}，{}）",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id(),
+                if start_minimized { "登录自启/最小化" } else { "正常启动" }
+            );
             // 上次全屏中被强杀时任务栏可能仍被藏着：按 marker 恢复，避免没有任务栏。
             commands::restore_taskbar_on_startup();
+            // 上次下载更新被中断留下的 `.part` 临时文件：启动时清掉（避免无界增长）。
+            updater::cleanup_partial_downloads();
             // Task 11：`load_config` 的第二个返回值是加载报告（是否从 .bak 回退、是否
             // 读取失败），必须经 `save_and_install_state` 带进 AppState——读配置时状态
             // 还没被 manage，且「读失败」要阻止默认值覆盖磁盘。
             let (cfg, load_report) = commands::load_config(app.handle());
+            // 配置没有可靠读到时（读失败 / 新 schema / 损坏回退），不要按内存里的默认值
+            // 去改注册表——那会把用户真实的「开机自启」设置在不知情的情况下关掉。
+            let skip_autostart_sync =
+                load_report.read_failed || load_report.recovered_from_backup;
+            let is_new_install = load_report.is_new;
             commands::save_and_install_state(app.handle(), &cfg, load_report);
+            if !skip_autostart_sync {
+                // 修复路径：安装目录变化（重装到新位置）时，把 Run 值改成当前 exe。
+                autostart::sync_at_startup(cfg.shell.auto_start);
+            }
 
             // Finding 1：这里不再有 `cfg.shell.home_url.parse().expect("home url")`——
             // 地址经 `resolve_main_url` 逐级校验回落（覆盖 → nasUrl → homeUrl → 默认常量），
             // 手改出来的非法 homeUrl 再也不会变成启动即 panic（release 下 R9 隐藏控制台，
             // panic 的表现就是「双击无反应」）。
             let url = commands::resolve_main_url(&cfg, None);
-            // 建窗细节（几何、注入载荷、标题跟随页面、加载日志）与重建路径共用一份定义
-            commands::build_main_window(app.handle(), url, &cfg)?;
+            // 建窗细节（几何、注入载荷、标题跟随页面、加载日志）与重建路径共用一份定义。
+            // 登录自启时 `start_visible=false`：页面照常加载，托盘常驻，不弹窗。
+            commands::build_main_window(app.handle(), url, &cfg, !start_minimized)?;
 
             tray::install(app.handle())?;
+            // 全局快捷键（启动级设置；注册失败只落日志）。
+            if cfg.shell.global_hotkey_enabled {
+                hotkey::install(app.handle().clone());
+            }
+            // 上次会话下载并校验好、但还没安装的更新包：恢复为 ready（重启后仍可安装）。
+            // 放在托盘安装之后：阶段变化会把「新版本已下载」写进托盘 tooltip。
+            updater::restore_ready_state(app.handle());
+            // 启动时自动检查更新（用户显式开启；发现新版本会自动下载，完成后托盘 tooltip
+            // 与标题栏徽标提示可安装）。
+            if cfg.shell.auto_check_updates {
+                let app_for_update = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || updater::run_check(app_for_update));
+            }
+            // 全新安装：自动打开设置窗，页面里的欢迎层引导填写 NAS 地址 / 选择 FN Connect。
+            // 登录自启（--minimized）时不要弹窗——用户的预期是「后台静默运行」。
+            if is_new_install && !start_minimized {
+                commands::open_settings(app.handle());
+            }
+            // 恢复上次会话（仅正常启动；登录自启的后台启动不恢复，避免拉起一堆重页面）。
+            if !start_minimized {
+                commands::restore_tab_session(app.handle());
+            }
             // T14a：托盘菜单只剩 4 个无状态动作项（显示窗口 / 重新加载 / 系统设置 / 退出），
             // 没有勾选态也没有置灰态，原先「把配置推给菜单」的 `sync_menus` 通路随之删除
             // ——不再存在「菜单状态与 config.json 不一致」这一类缺陷。
@@ -74,6 +142,9 @@ fn main() {
                         return; // 不 prevent_close → 窗口被销毁，`Destroyed` 里再建新的
                     }
                     commands::save_window_geom(app);
+                    // 用户主动关窗（含收进托盘）时保存标签会话；重建路径不保存
+                    // （那一轮的标签已经复位成 main，写进去会把真实会话覆盖掉）。
+                    commands::save_tab_session(app);
                     // gap (c)：`shell.closeToTray`（默认 true = D5 的关窗隐藏）。
                     // false 时不拦这次关闭 → 主窗口真的关闭；它是最后一个窗口时
                     // tauri 发出 `ExitRequested` 并结束进程。
@@ -130,7 +201,7 @@ fn main() {
             commands::import_wallpaper,
             // Task 14b：设置窗托管上游 popup UI 所需的三条。
             // - get_local_store / set_local_store：上游 `chrome.storage.local` 里那些
-            //   **本壳配置模型没有对应字段**的扩展本地状态（目前只有更新检查状态），落在
+            //   **本壳配置模型没有对应字段**的扩展本地状态（目前：首次引导 `onboardingDone`），落在
             //   配置目录的 local-store.json；只存字符串、有键名/单值/总量上限、不做路径解析。
             // - request_app_items：**无参数**地请主窗口页面重新汇报一次启动台应用项
             //   （上游 popup 的逐项 UI 会主动要列表，而本壳只有页面侧能发起那次请求）。
@@ -149,11 +220,60 @@ fn main() {
             commands::tab_new,
             commands::tab_switch,
             commands::tab_close,
+            commands::tab_reopen,
+            commands::tab_reload,
+            commands::tab_close_others,
+            commands::tab_suspend,
+            // 标签右键菜单（原生）：titlebar 只传「右键了哪个标签 + 坐标」。
+            commands::open_tab_menu,
+            // 标签栏「有新版本」徽标 → 打开设置窗（只授 titlebar）。
+            commands::open_settings_window,
             // 全屏按钮（titlebar）与 Esc 退出全屏共用；只授 titlebar。
             commands::set_fullscreen,
+            // 设置 → 高级：打开运行日志（路径由宿主解析，不接收任何参数）。
+            commands::open_log,
+            // 设置 → 高级：立即重启（证书 / 页面代理等启动级设置生效）。
+            commands::restart_app,
+            // 设置 → 通用 / 首次引导：测试 NAS 地址连通性（DNS/TCP/TLS/HTTP）。
+            commands::test_connection,
+            // 设置 → 高级：导出一份可回传的诊断文本。
+            commands::export_diagnostics,
         ])
         .run(tauri::generate_context!());
     // 进程正常结束（托盘退出 / 最后一个窗口关闭）时兜底还原任务栏；幂等，没藏过就什么都不做。
     commands::restore_taskbar();
-    result.expect("fnOS 启动失败");
+    // release 下没有控制台：setup/run 失败时 panic 是「双击无反应」。先落一行日志，
+    // 再用原生 MessageBox 把原因摆到用户面前（这是唯一还能用的反馈通道）。
+    if let Err(e) = result {
+        let log_path = paths::config_dir().join(logfile::LOG_FILE_NAME);
+        logfile::flog!("[fnos] 启动失败：{e}");
+        show_startup_error(&format!(
+            "fnOS 启动失败：{e}\n\n日志：{}",
+            log_path.display()
+        ));
+    }
+}
+
+/// 启动失败的原生提示（release 无控制台，panic 文本不可见）。
+#[cfg(windows)]
+fn show_startup_error(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "fnOS 启动失败"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_startup_error(text: &str) {
+    eprintln!("{text}");
 }

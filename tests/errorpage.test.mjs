@@ -40,6 +40,13 @@ test('错误页把自己的自检结论写进 document.title（宿主的可观�
   assert.ok(HTML.includes("getElementById('fnos-ui-mods-"), '自检必须查真实的 mods 元素 id');
 });
 
+test('「立即重试」按钮只写控制标题，不开 IPC', () => {
+  assert.ok(HTML.includes('id="erretryBtn"'), '必须有「立即重试」按钮');
+  assert.ok(HTML.includes("document.title = 'FNOSRETRY:retry'"), '按钮只能写控制标题');
+  assert.ok(!HTML.includes('__TAURI__') && !HTML.includes('invoke('), '错误页不得调用 IPC');
+  assert.ok(!/http-equiv="refresh"/i.test(HTML), '不得依赖 meta refresh');
+});
+
 test('错误页把失败地址 / 原因 / 下一步 / 自动重试退避都画出来', () => {
   for (const id of ['eurl', 'ereason', 'erretry', 'ertips']) {
     assert.ok(HTML.includes(`id="${id}"`), `缺少 id=${id} 的节点`);

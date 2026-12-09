@@ -5,6 +5,12 @@
 (function () {
   var W = typeof window !== 'undefined' ? window : globalThis;
   var D = W.document;
+  // 顶层文档守卫：WebView2 的初始化脚本会注入到**所有子框架**，而同源 iframe 能通过
+  // origin 闸门。上游 content-script 自己就 `if (window.top !== window) return;`；本壳的
+  // 覆盖样式（把 `pl-[66px]` 等直接子元素内边距置 0、强制不透明、登录按钮强制可见）与
+  // Dock 预留清除表在 fnOS 应用 iframe 里没有语义，只会破坏应用自身布局。
+  // 取不到 top/self（测试 harness / 受限环境）时不拦，保持原行为。
+  try { if (W.top !== W.self) return; } catch (e) { return; }
   var SHELL = W.__FNOS_SHELL__ || { assets: {} };
   var META = SHELL.meta || {};
   var MOD_SCRIPT_ID = 'fnos-ui-mods-script';
@@ -47,12 +53,21 @@
     modFallbackFailed: false
   };
 
-  function installFallbackCss() {
+  /**
+   * 兜底安装的上游 CSS。不传参 = 全部 7 份（保留给单测/诊断口）；
+   * 正常自检只传「对应的受管 link 确实失效」的那几份。
+   *
+   * 为什么不能整包装：windows/mac 标题栏、classic/spotlight 启动台是**互斥**的两组，
+   * 同时装进 adoptedStyleSheets 时后装的 mac/spotlight 会压过用户真正选的 windows/classic
+   * （同特异性、同为 !important）。`basePresetEnabled=false` 的用户也不该被整包补回。
+   */
+  function installFallbackCss(files) {
     if (!D.adoptedStyleSheets || typeof CSSStyleSheet !== 'function') return;
+    var wanted = Array.isArray(files) ? files : CSS_FILES;
     var sheets = [];
-    var files = [];
-    for (var i = 0; i < CSS_FILES.length; i++) {
-      var name = CSS_FILES[i];
+    var installedNames = [];
+    for (var i = 0; i < wanted.length; i++) {
+      var name = wanted[i];
       if (cssInstalled[name]) continue; // 幂等：同一份不重复构造/不重复计数
       var text = SHELL.assets && SHELL.assets[name];
       if (typeof text !== 'string') continue;
@@ -60,7 +75,7 @@
         var sheet = new CSSStyleSheet();
         sheet.replaceSync(text);
         sheets.push(sheet);
-        files.push(name);
+        installedNames.push(name);
       } catch (e) { /* replaceSync 不可用则放弃该文件 */ }
     }
     if (!sheets.length) return;
@@ -69,21 +84,48 @@
     } catch (e) {
       return; // 安装失败不记账，下次自检仍可重试
     }
-    for (var j = 0; j < files.length; j++) cssInstalled[files[j]] = true;
+    for (var j = 0; j < installedNames.length; j++) cssInstalled[installedNames[j]] = true;
     state.fallbackInstalled += sheets.length;
   }
 
-  function cssMissing() {
+  /**
+   * 受管 link id → 需要补装的文件（按用户当前选择取互斥组）。
+   * 与 `CSS_IDS` 一一对应；basic / desktop-icon / lockscreen 只有一份。
+   */
+  function fallbackFilesFor(id) {
+    var mods = SHELL.mods || {};
+    if (id === 'fnos-ui-mods-basic-style') {
+      // 用户关掉「基础预设」时，即便 link 还在也不该由兜底把它装回来。
+      return mods.basePresetEnabled === false ? [] : ['basic_mod.css'];
+    }
+    if (id === 'fnos-ui-mods-titlebar-style') {
+      return [mods.titlebarStyle === 'mac' ? 'mac_titlebar_mod.css' : 'windows_titlebar_mod.css'];
+    }
+    if (id === 'fnos-ui-mods-launchpad-style') {
+      return [mods.launchpadStyle === 'spotlight' ? 'spotlight_launchpad_mod.css' : 'classic_launchpad_mod.css'];
+    }
+    if (id === 'fnos-ui-mods-desktop-icon-mod-style') return ['desktop_icon_mod.css'];
+    if (id === 'fnos-ui-mods-lockscreen-style') return ['lockscreen_mod.css'];
+    return [];
+  }
+
+  /** 哪些受管 link 已注入但没生效（CSP/data: 被拦）→ 返回要补装的文件；空数组 = 不该兜底。 */
+  function missingCssFiles() {
+    var out = [];
     for (var i = 0; i < CSS_IDS.length; i++) {
       var el = D.getElementById(CSS_IDS[i]);
-      if (el && !el.sheet) return true;
+      if (!el || el.sheet) continue; // 一个 link 都没有：上游可能还没跑到，交给上游
+      var files = fallbackFilesFor(CSS_IDS[i]);
+      for (var j = 0; j < files.length; j++) {
+        if (out.indexOf(files[j]) < 0) out.push(files[j]);
+      }
     }
-    // 一个 link 都没有：上游可能还没跑到，交给上游
-    return false;
+    return out;
   }
 
   function cssSelfCheck() {
-    if (cssMissing()) installFallbackCss();
+    var files = missingCssFiles();
+    if (files.length) installFallbackCss(files);
   }
 
   // ---------- 本壳自己的样式覆盖（与上游 mod 无关，永远装） ----------

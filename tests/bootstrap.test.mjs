@@ -70,6 +70,11 @@ function load(shell, doc, opts = {}) {
     MutationObserver: MO
   };
   win.window = win;
+  if (opts.childFrame) {
+    // 子框架语义：window.top !== window.self（默认两者都不存在，守卫视为顶层）
+    win.top = {};
+    win.self = win;
+  }
   const fn = new Function(
     'window', 'document', 'TextEncoder', 'queueMicrotask', 'btoa', 'CSS', 'CSSStyleSheet', 'setTimeout', 'MutationObserver',
     SHIM + '\n' + BOOT + '\nreturn window;'
@@ -248,6 +253,49 @@ test('7 个受管 CSS 文件都可经 adoptedStyleSheets 补装（R29）', () =>
   assert.equal(w.__FNOS_BOOTSTRAP__.fallbackInstalled, 7);
   assert.equal(doc.adoptedStyleSheets.length, 7);
   assert.deepEqual(w.__installedSheets.map((s) => s.cssText), files.map((f) => '.' + f + '{}'));
+});
+
+test('CSP 兜底只补装当前选择的互斥样式（windows/classic 不会被 mac/spotlight 覆盖）', () => {
+  const files = [
+    'basic_mod.css', 'windows_titlebar_mod.css', 'mac_titlebar_mod.css',
+    'classic_launchpad_mod.css', 'spotlight_launchpad_mod.css',
+    'desktop_icon_mod.css', 'lockscreen_mod.css'
+  ];
+  const assets = {};
+  for (const f of files) assets[f] = '.' + f + '{}';
+  const doc = fakeDom({ readyState: 'complete' });
+  // 两个受管 link 都注入失败（被 CSP 拦掉）
+  doc.nodes.push({ id: 'fnos-ui-mods-titlebar-style', sheet: null });
+  doc.nodes.push({ id: 'fnos-ui-mods-launchpad-style', sheet: null });
+  const w = load({ mods: { titlebarStyle: 'mac', launchpadStyle: 'spotlight' }, local: {}, assets }, doc);
+  const texts = doc.adoptedStyleSheets.map((s) => s.cssText);
+  assert.ok(texts.includes('.mac_titlebar_mod.css{}'), '必须补 mac 标题栏');
+  assert.ok(texts.includes('.spotlight_launchpad_mod.css{}'), '必须补 spotlight 启动台');
+  assert.ok(!texts.includes('.windows_titlebar_mod.css{}'), '不得补另外一组（会压过用户选择）');
+  assert.ok(!texts.includes('.classic_launchpad_mod.css{}'), '不得补另外一组（会压过用户选择）');
+});
+
+test('基础预设关闭时不补 basic_mod.css（尊重 basePresetEnabled=false）', () => {
+  const doc = fakeDom({ readyState: 'complete' });
+  doc.nodes.push({ id: 'fnos-ui-mods-basic-style', sheet: null });
+  const assets = { 'basic_mod.css': '.basic{}' };
+  const w = load({ mods: { basePresetEnabled: false }, local: {}, assets }, doc);
+  assert.equal(w.__FNOS_BOOTSTRAP__.fallbackInstalled, 0);
+  assert.ok(!doc.adoptedStyleSheets.some((s) => s.cssText === '.basic{}'));
+});
+
+test('顶层文档守卫：同源 iframe 里不装壳覆盖样式 / Dock 预留表', () => {
+  // 对照组：顶层文档照常装配
+  const topDoc = fakeDom({ readyState: 'complete' });
+  const top = load(SHELL, topDoc);
+  assert.equal(typeof top.__FNOS_BOOTSTRAP__, 'object');
+
+  // 子框架（window.top !== window.self）：初始化脚本会被注入，但本壳一个字节都不装
+  const childDoc = fakeDom({ readyState: 'complete' });
+  const child = load(SHELL, childDoc, { childFrame: true });
+  assert.equal(childDoc.adoptedStyleSheets.length, 0, '子框架不得装任何壳样式');
+  assert.equal(typeof child.__FNOS_BOOTSTRAP__, 'undefined', '子框架必须直接 return（不暴露装配口）');
+  assert.equal(typeof child.__FNOS_SHELL_CSS__, 'undefined', '子框架不得暴露 Dock 预留下发口');
 });
 
 test('缺 __FNOS_SHELL__ / assets 时不抛异常', () => {

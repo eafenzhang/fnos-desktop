@@ -22,6 +22,12 @@
   #erretry { color: #ffd479; }
   #ercheck { color: #8b9096; font-size: 12px; margin-top: 16px; }
   #ertips { color: #c8ccd1; border-top: 1px solid #2e3034; padding-top: 12px; margin-top: 16px; }
+  #erretryBtn {
+    margin-top: 6px; padding: 7px 16px; border-radius: 7px; cursor: pointer;
+    background: #2f6fed; border: 1px solid #4a84ff; color: #fff;
+    font: 13px/1.4 "Microsoft YaHei", system-ui, sans-serif;
+  }
+  #erretryBtn:disabled { opacity: .55; cursor: default; }
 </style>
 </head>
 <body>
@@ -30,7 +36,8 @@
   <p id="eurl"><span class="k">地址：</span><code>读取中…</code></p>
   <p id="ereason"><span class="k">原因：</span>读取中…</p>
   <p id="erretry"></p>
-  <p id="ertips">可以这样重试：托盘菜单 →「重新加载」；或等待上面的自动退避重试（第 5 次失败后停止）。</p>
+  <p><button id="erretryBtn" type="button">立即重试</button></p>
+  <p id="ertips">也可以：托盘菜单 →「重新加载」；或等待上面的自动退避重试（第 5 次失败后停止）。</p>
   <p id="ercheck"></p>
 </main>
 <script>
@@ -109,6 +116,22 @@
       if (left <= 0) { clearInterval(timer); timer = null; }
     }, 1000);
   };
+
+  // 「立即重试」：错误页没有 IPC 权限，只能写控制标题让宿主重建主窗口
+  // （`commands.rs::RETRY_TITLE`；只在内置错误页这一态被接受）。
+  var retryBtn = document.getElementById('erretryBtn');
+  if (retryBtn) {
+    retryBtn.addEventListener('click', function () {
+      retryBtn.disabled = true;
+      retryBtn.textContent = '正在重试…';
+      try { document.title = 'FNOSRETRY:retry'; } catch (e) { /* 写不动标题就等自动重试 */ }
+      setTimeout(function () {
+        if (!retryBtn.isConnected) return;
+        retryBtn.disabled = false;
+        retryBtn.textContent = '立即重试';
+      }, 4000);
+    });
+  }
 })();
 </script>
 </body>

@@ -1,4 +1,4 @@
-// keys.js（P0-3）的契约：标签页快捷键只认四个白名单组合，且不抢页面编辑区的按键。
+// keys.js（P0-3）的契约：标签页快捷键只认白名单组合，且不抢页面编辑区的按键。
 //
 // 这个脚本跑在每个标签页里（焦点在哪就在哪生效），把组合键写成 `document.title` 的
 // `FNOSKEY:<action>` 控制前缀，由宿主 `commands.rs::handle_tab_key` 执行。
@@ -71,7 +71,7 @@ function press(env, ev) {
 
 test('源码级：只认白名单动作（含 Esc 退出全屏）、只认物理 Ctrl、不碰 DOM、不开 IPC', () => {
   assert.ok(KEYS.includes("var KEY_TITLE_PREFIX = 'FNOSKEY:';"), '前缀必须写死成 FNOSKEY:');
-  for (const act of ["'new'", "'close'", "'next'", "'prev'", "'exit-fullscreen'"]) {
+  for (const act of ["'new'", "'close'", "'reopen'", "'next'", "'prev'", "'exit-fullscreen'"]) {
     assert.ok(KEYS.includes(act), `白名单动作缺失：${act}`);
   }
   assert.ok(KEYS.includes('if (!e.ctrlKey || e.altKey || e.metaKey) return null;'),
@@ -85,11 +85,13 @@ test('源码级：只认白名单动作（含 Esc 退出全屏）、只认物理
     '同源 iframe 必须把白名单动作转发给顶层');
 });
 
-test('Ctrl+T → new，Ctrl+W → close，Ctrl+Tab → next，Ctrl+Shift+Tab → prev', () => {
+test('Ctrl+T → new，Ctrl+W → close，Ctrl+Shift+T → reopen，Ctrl+Tab → next，Ctrl+Shift+Tab → prev', () => {
   const cases = [
     [{ key: 't' }, 'new'],
     [{ key: 'T' }, 'new'],
     [{ key: 'w' }, 'close'],
+    [{ key: 't', shiftKey: true }, 'reopen'],
+    [{ key: 'T', shiftKey: true }, 'reopen'],
     [{ key: 'Tab' }, 'next'],
     [{ key: 'Tab', shiftKey: true }, 'prev'],
   ];

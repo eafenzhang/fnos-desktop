@@ -138,6 +138,29 @@
     (D.head || D.documentElement).appendChild(el);
   }
 
+  /**
+   * 卸下本脚本自己的样式表（关掉自动隐藏时）。
+   *
+   * 这些规则不只是显隐过渡：`[class*="!left-["]…` 那组会把「最大化到工作区」的应用窗口
+   * 永远压成 `left:0;width:100%`。旧实现 teardown 只还原元素 class/内联值，样式表常驻在
+   * 文档里——关掉自动隐藏后 Dock 回来了，最大化窗口却仍被按「没有 Dock」的宽度铺开。
+   */
+  function removeStyle() {
+    try {
+      if (D.adoptedStyleSheets) {
+        var kept = [];
+        for (var i = 0; i < D.adoptedStyleSheets.length; i++) {
+          if (!D.adoptedStyleSheets[i].__fnosDock) kept.push(D.adoptedStyleSheets[i]);
+        }
+        D.adoptedStyleSheets = kept;
+      }
+    } catch (e) { /* 不可写就只处理 <style> */ }
+    var el = D.getElementById(STYLE_ID);
+    if (el && el.parentNode) {
+      try { el.parentNode.removeChild(el); } catch (e) { /* 元素已被移走 */ }
+    }
+  }
+
   /** 元素像不像 Dock 容器：窄长条（竖条：宽 ≤140 且高 ≥140；横条：高 ≤140 且宽 ≥140）。 */
   function dockShaped(el) {
     var w = el.offsetWidth || 0;
@@ -345,17 +368,31 @@
     }
   }
 
-  /** 已记账的回收是否仍然有效：元素还在文档里、且覆盖还在（否则应当**立刻**重扫）。 */
+  /**
+   * 已记账的回收是否仍然有效：元素还在文档里、且覆盖还在（否则应当**立刻**重扫）。
+   *
+   * 失效条目**顺手删掉**：fnOS 会动态重建内容区容器（悬浮唤出 Dock、切启动台都会），
+   * 旧实现只返回 false 不清理，于是 `reclaimed` 永久留着已断开元素（整棵子树被强引用，
+   * 长时间会话里反复累积）且节流永远被绕过（每个 DOM 批次都全量重扫）。
+   */
   function reclaimStillValid() {
     if (!reclaimed.length) return true; // 还没扫过：交给节流（首轮 lastPaddingPass = 0 必跑）
-    for (var i = 0; i < reclaimed.length; i++) {
+    var removed = false;
+    for (var i = reclaimed.length - 1; i >= 0; i--) {
       var item = reclaimed[i];
-      if (!item.el || item.el.isConnected === false) return false;
-      try {
-        if (!item.el.style.getPropertyValue(item.prop)) return false;
-      } catch (e) { return false; }
+      var dead = !item.el || item.el.isConnected === false;
+      if (!dead) {
+        try {
+          if (!item.el.style.getPropertyValue(item.prop)) dead = true;
+        } catch (e) { dead = true; }
+      }
+      if (dead) {
+        reclaimed.splice(i, 1);
+        removed = true;
+      }
     }
-    return true;
+    // 有失效条目 = 容器被换过：让调用方立刻补扫（等到节流窗口结束会闪一下空白）。
+    return !removed;
   }
 
   /**
@@ -414,6 +451,15 @@
     var api = W.__FNOS_SHELL_CSS__;
     if (!api || typeof api.setDockReclaim !== 'function') return;
     try { api.setDockReclaim(on); } catch (e) { /* 装/卸失败不致命：JS 中和仍在 */ }
+  }
+
+  /**
+   * Dock 开关会改变内容区可用宽度（预留被回收/还原），但视口尺寸不变——windowpos 的
+   * resize 节流会忽略这种事件。显式叫它按新内容盒重排一次（钩子不存在时静默跳过）。
+   */
+  function notifyWindowposReflow() {
+    if (typeof W.__FNOS_WINDOWPOS_REFLOW__ !== 'function') return;
+    try { W.__FNOS_WINDOWPOS_REFLOW__(); } catch (e) { /* 窗口重排失败不影响 Dock */ }
   }
 
   // ---------- 接管与还原 ----------
@@ -627,7 +673,15 @@
     if (idleTimer) { W.clearTimeout(idleTimer); idleTimer = null; }
     idleTimer = W.setTimeout(function () {
       idleTimer = null;
-      if (enabled && dock && !fullscreen) setShown(false);
+      if (enabled && dock && !fullscreen) {
+        // 指针停在 Dock 上（看图标 tooltip / 应用预览 / 右键菜单）时没有任何指针事件，
+        // 但这不是「离开」：这时藏 Dock 会把用户正在看的东西从指针底下抽走。
+        // 重新计时，等指针真的离开后再走 IDLE_MS。
+        var hovered = false;
+        try { hovered = dock.matches(':hover'); } catch (e) { /* 老内核不支持就照旧走兜底 */ }
+        if (hovered) { armIdle(); return; }
+        setShown(false);
+      }
     }, IDLE_MS);
   }
 
@@ -688,6 +742,8 @@
     W.addEventListener('blur', onHideSignal);
     armIdle();
     locate();
+    // 内容区 padding 变了但视口尺寸没变：已打开的窗口要重新按新内容盒居中。
+    notifyWindowposReflow();
   }
 
   function teardown() {
@@ -705,7 +761,9 @@
       // 先卸样式层的预留清除表，再派发 resize：否则 fnOS 会按仍被回收的布局重排，
       // 之后样式表卸下布局再变一次却没有第二个 resize，窗口会停在错误位置。
       applyDockReclaim(false);
+      removeStyle();
       notifyResize();
+      notifyWindowposReflow();
     }
   }
 

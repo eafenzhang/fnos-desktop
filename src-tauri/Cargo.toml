@@ -1,6 +1,6 @@
 [package]
 name = "fnos-desktop"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 build = "build.rs"
 
@@ -20,8 +20,9 @@ serde_json = "1"
 # （`tauri-2.12.0/src/lib.rs:92` 的 `pub use url::Url`），版本由 tauri 统一到同一个 2.x，
 # 因此两个类型可直接互用、无需转换。
 url = "2"
-# T14c 修复轮 21：托盘「检查更新」——拉 GitHub Releases 的 latest 比对版本号。阻塞式
-# HTTP 放在 `spawn_blocking` 里跑；升级动作本身由用户在浏览器里完成，本壳不下载不安装。
+# T14g：设置 → 更新「检查更新」——拉 GitHub Releases 的 latest 比对版本号，有新版本时
+# 自动下载安装包（sha256 校验）并由设置页实时显示进度。阻塞式 HTTP 放在 `spawn_blocking`
+# 里跑；安装动作经 `install_update` 触发 NSIS 静默安装。
 ureq = { version = "2", default-features = true }
 # P1-5：安装包完整性校验。配上 `shell.updateMirrorPrefix` 之后，GitHub 的 HTTPS 不再是
 # 唯一来源，下载完必须拿 release API 的 `assets[].digest`（sha256）比对一次再执行。
@@ -30,7 +31,14 @@ sha2 = "0.10"
 [target.'cfg(windows)'.dependencies]
 # 原生 MessageBoxW：检查结果要能从托盘动作直接反馈给用户（release 无控制台，
 # 主窗口页面也不是放这条消息的地方——那是 fnOS 的 WebUI）。
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+# DataExchange / Memory / Ole：标签右键菜单的「复制地址」走原生剪贴板
+#（Clipboard API 在无 DOM 用户手势的原生菜单回调里不可靠）。
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+# 渲染进程崩溃恢复：Tauri 暴露了 WebView2 controller，但 ProcessFailed 事件要用
+# webview2-com 的 handler 类型挂上去（版本与 wry 0.57 传递依赖一致）。
+webview2-com = "0.39"
+# 标签休眠：ICoreWebView2_3::TrySuspend/Resume 需要 Interface::cast；版本与 wry 一致。
+windows = "0.62"
 # 全屏悬浮标题栏：通过 Tauri 的 PlatformWebview::controller() 调 ParentWindow 拿子窗口
 # HWND，再用 SetWindowPos 提到内容 Webview 之上。webview2-com 是 tauri 的传递依赖，
 # 不在本清单重复声明（避免将来锁出第二份版本）。

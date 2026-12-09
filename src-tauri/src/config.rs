@@ -137,11 +137,24 @@ impl WindowGeom {
     }
 }
 
+/// 地址簿里的一个 NAS（多地址快速切换）。
+///
+/// 不同 host 的登录 cookie 天然隔离（cookie 按域存取）；**同一 host 的不同账号**会
+/// 共用 WebView2 登录态——需要多账号隔离时要单独的数据目录，当前未做（见 README 限制）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NasProfile {
+    pub name: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ShellConfig {
     pub home_url: String,
     pub nas_url: String,
+    /// NAS 地址簿（最多 8 条，URL 必须合法；名称可空，自动取 host）。
+    pub nas_profiles: Vec<NasProfile>,
     pub inject_enabled: bool,
     pub close_to_tray: bool,
     /// T14c：Dock（fnOS WebUI 的任务栏）自动隐藏，**默认关**。
@@ -173,6 +186,50 @@ pub struct ShellConfig {
     /// host 非本机/内网/保留地址；加速服务本身由用户选择并自担信任）。
     /// 只影响**安装包下载**；版本比对 API 仍直连 api.github.com。
     pub update_mirror_prefix: String,
+    /// 检查更新与下载安装包使用的 HTTP/HTTPS 代理（默认空 = 直连，不使用系统代理）。
+    ///
+    /// 为什么需要：ureq 不读取 Windows 系统代理设置，`api.github.com` 在不挂代理的
+    /// 网络里可能不可达；而检查更新是整条更新链的第一步（API 不通 = 永远发现不了新版本）。
+    /// 形如 `http://127.0.0.1:7890` / `http://user:pass@proxy.example:8080`。
+    /// **明文存在 config.json 里**——设置页会如实提示；只用可信代理。
+    pub update_proxy: String,
+    /// 忽略 HTTPS 证书错误（默认关；**仅用于自签证书的局域网 NAS**）。
+    ///
+    /// WebView2 对自签证书会直接拒绝加载，而很多局域网 NAS 只提供
+    /// `https://192.168.x.x:5666` + 自签证书。打开后所有内容 Webview 都带
+    /// `--ignore-certificate-errors`（标题栏/设置页是本地资产，不受影响）。
+    ///
+    /// **风险**：关闭证书校验后，同一 Webview 里访问的任何第三方页面也不再验证身份；
+    /// 设置页会明确提示，只应在可信网络里使用。改动需要重建主窗口（参数在建 Webview
+    /// 时生效），因此进入 `payload_changed` 判据。
+    pub ignore_certificate_errors: bool,
+    /// 页面 Webview（NAS 页面与外部应用）使用的代理（默认空 = 直连，使用系统代理）。
+    ///
+    /// 形如 `http://127.0.0.1:7890` / `socks5://127.0.0.1:1080`。只作用于内容 Webview
+    /// （`--proxy-server=`），不作用于标题栏/设置页；改动需要重建主窗口。
+    /// 与更新代理分开：更新走 `updateProxy`，NAS 页面走这里。
+    pub webview_proxy: String,
+    /// 启动时恢复上次打开的外部应用标签（默认关）。会话文件是配置目录的 `session.json`，
+    /// 只保存 http(s) 地址、最多 10 条；登录自启（`--minimized`）不恢复，避免后台拉起
+    /// 一堆重页面。
+    pub restore_tabs: bool,
+    /// 窗口置顶（默认关）。
+    pub always_on_top: bool,
+    /// 手动启动（快捷方式 / 开始菜单）时也收进托盘、不弹主窗口（默认关）。
+    /// 登录自启已经固定最小化，与此无关。改动下次启动生效。
+    pub start_minimized: bool,
+    /// 全局快捷键 `Ctrl+Alt+N` 呼出主窗口（默认关；启动级设置，修改后需重启）。
+    pub global_hotkey_enabled: bool,
+    /// 启动时自动检查更新（默认关；开启后会**自动下载**新版本，完成后托盘 tooltip 与
+    /// 标题栏「新版本」徽标提示可安装）。
+    pub auto_check_updates: bool,
+    /// 开机自动启动（默认关）：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+    /// 的 `fnOS Desktop` 值，命令行带 `--minimized`——登录 Windows 后在托盘后台运行，
+    /// 不弹主窗口。开关本身在设置 → 通用；注册表同步由 [`crate::autostart`] 负责。
+    ///
+    /// 为什么要这个键：本壳的常驻形态是托盘（D5 关窗只隐藏），登录后还得手动点一次
+    /// 才开始保活/收消息，与「NAS 桌面常驻」的定位不一致。
+    pub auto_start: bool,
     pub window: WindowGeom,
 }
 
@@ -181,11 +238,21 @@ impl Default for ShellConfig {
         Self {
             home_url: DEFAULT_HOME_URL.into(),
             nas_url: String::new(),
+            nas_profiles: Vec::new(),
             inject_enabled: true,
             close_to_tray: true,
             dock_auto_hide: false,
             keep_alive_minutes: 10,
             update_mirror_prefix: String::new(),
+            update_proxy: String::new(),
+            ignore_certificate_errors: false,
+            webview_proxy: String::new(),
+            restore_tabs: false,
+            always_on_top: false,
+            start_minimized: false,
+            global_hotkey_enabled: false,
+            auto_check_updates: false,
+            auto_start: false,
             window: WindowGeom::default(),
         }
     }
@@ -598,6 +665,28 @@ pub fn stored_wallpaper_name(original: &str, bytes: &[u8]) -> String {
     format!("{stem}-{:016x}.{ext}", fnv1a64(bytes))
 }
 
+/// 是否是**本壳导入壁纸时生成**的落盘名（`<stem>-<16 位 hex>.<ext>`）。
+///
+/// 只用于「换图/清除后清理旧文件」：配置目录是用户的，绝不能按扩展名横扫——
+/// 必须严格匹配 [`stored_wallpaper_name`] 的产物形状（小写 stem + 16 位十六进制指纹）。
+pub fn is_generated_wallpaper_name(name: &str) -> bool {
+    if !is_wallpaper_name(name) {
+        return false;
+    }
+    let Some((stem, _ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((prefix, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    hash.len() == 16
+        && hash.chars().all(|c| c.is_ascii_hexdigit())
+        && !prefix.is_empty()
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
 /// `<path>.bak`（追加式命名：对 `config.json` 得 `config.json.bak`）。
 fn bak_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
@@ -617,6 +706,12 @@ pub struct LoadReport {
     /// 磁盘——那会把一份可能完好的用户配置永久覆盖掉。读失败时本次运行仍用默认配置
     /// （内存态），但**不落盘**，原文件留给用户/排障流程处理。
     pub read_failed: bool,
+    /// `schemaVersion` 比本程序新：本版本**无法安全解释**这份配置（未知字段会在下次保存时
+    /// 丢失）。与 [`Self::read_failed`] 一样，本次会话必须拒绝所有写盘——否则启动路径会
+    /// 立刻用默认值覆盖原文件，把「版本过新」变成不可逆的降级。
+    pub schema_too_new: bool,
+    /// `config.json` **不存在**（全新安装）。只用于首次启动引导与「是否要自动打开设置窗」。
+    pub is_new: bool,
 }
 
 /// 把损坏原文写成 `.bak`，并按「是否真的写成功」给出报告（Task 11 的状态条据此回显）。
@@ -624,6 +719,8 @@ fn write_backup(path: &Path, text: &str) -> LoadReport {
     LoadReport {
         recovered_from_backup: std::fs::write(bak_path(path), text).is_ok(),
         read_failed: false,
+        schema_too_new: false,
+        is_new: false,
     }
 }
 
@@ -726,6 +823,35 @@ fn sanitize_string_list_field(obj: &mut Map<String, Value>, key: &str) {
                     } else {
                         Some(Value::String(t.to_string()))
                     }
+                })
+                .collect::<Vec<Value>>(),
+        ),
+        _ => None,
+    };
+    match list {
+        Some(l) => {
+            obj.insert(key.into(), Value::Array(l));
+        }
+        None => {
+            obj.remove(key);
+        }
+    }
+}
+
+/// `Array<{name,url}>`：只保留 url 非空的对象，丢掉多余字段；类型不合法 → 删除整段。
+fn sanitize_nas_profiles_field(obj: &mut Map<String, Value>, key: &str) {
+    let list = match obj.get(key) {
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .filter_map(|item| {
+                    let Value::Object(o) = item else { return None };
+                    let name = o.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                    let url = o.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                    if url.is_empty() {
+                        return None;
+                    }
+                    Some(serde_json::json!({ "name": name, "url": url }))
                 })
                 .collect::<Vec<Value>>(),
         ),
@@ -850,12 +976,30 @@ fn sanitize_config_value(raw: Value) -> Value {
     root.insert("local".into(), Value::Object(local));
 
     let mut shell = take_object(&mut root, "shell");
-    for key in ["homeUrl", "nasUrl", "updateMirrorPrefix"] {
+    for key in [
+        "homeUrl",
+        "nasUrl",
+        "updateMirrorPrefix",
+        "updateProxy",
+        "webviewProxy",
+    ] {
         sanitize_string_field(&mut shell, key);
     }
-    for key in ["injectEnabled", "closeToTray", "dockAutoHide"] {
+    for key in [
+        "injectEnabled",
+        "closeToTray",
+        "dockAutoHide",
+        "autoStart",
+        "ignoreCertificateErrors",
+        "restoreTabs",
+        "alwaysOnTop",
+        "startMinimized",
+        "globalHotkeyEnabled",
+        "autoCheckUpdates",
+    ] {
         sanitize_bool_field(&mut shell, key);
     }
+    sanitize_nas_profiles_field(&mut shell, "nasProfiles");
     sanitize_u32_field(&mut shell, "keepAliveMinutes");
     sanitize_window_field(&mut shell, "window");
     root.insert("shell".into(), Value::Object(shell));
@@ -916,6 +1060,30 @@ impl Config {
             Some(_) => self.shell.home_url = self.shell.home_url.trim().to_string(),
             None => self.shell.home_url = DEFAULT_HOME_URL.into(),
         }
+        // NAS 地址簿：只留合法 URL（去空白、按 URL 去重、最多 8 条）；名称空时取 host。
+        let mut seen_profiles = std::collections::HashSet::new();
+        let mut profiles = Vec::new();
+        for profile in std::mem::take(&mut self.shell.nas_profiles) {
+            let Some(parsed) = parse_web_url(&profile.url) else {
+                continue;
+            };
+            let url = profile.url.trim().to_string();
+            if !seen_profiles.insert(url.to_ascii_lowercase()) {
+                continue;
+            }
+            let mut name: String = profile.name.trim().chars().take(32).collect();
+            if name.is_empty() {
+                name = parsed
+                    .host_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "NAS".into());
+            }
+            profiles.push(NasProfile { name, url });
+            if profiles.len() >= 8 {
+                break;
+            }
+        }
+        self.shell.nas_profiles = profiles;
         // Item 2：窗口几何在这里夹取（`load` 与 `save` 都必经 `normalize`，
         // `set_config` / `reset_config` 也各自显式调用；T13b fix round 1 订正：托盘精简后
         // `commands::set_inject_enabled` 已删除，开关改动现在同样走 `set_config`），因此
@@ -925,6 +1093,17 @@ impl Config {
         // 保活心跳间隔的上限（T14c）：手改配置写成天文数字没有意义，夹到一天。
         if self.shell.keep_alive_minutes > 1440 {
             self.shell.keep_alive_minutes = 1440;
+        }
+        // 更新代理 / 镜像前缀只做「形状卫生」：去空白；超长（手改配置塞了一整段文本）
+        // 直接清空，具体的 URL 合法性在 updater 使用点校验（错误文案更贴近使用场景）。
+        self.shell.update_mirror_prefix = self.shell.update_mirror_prefix.trim().to_string();
+        self.shell.update_proxy = self.shell.update_proxy.trim().to_string();
+        if self.shell.update_proxy.chars().count() > 512 {
+            self.shell.update_proxy.clear();
+        }
+        self.shell.webview_proxy = self.shell.webview_proxy.trim().to_string();
+        if self.shell.webview_proxy.chars().count() > 256 {
+            self.shell.webview_proxy.clear();
         }
         // 保存 NAS WebUI 地址时自动把其 origin 并入注入白名单（跳过 1.5s 探测），幂等。
         // `nas_target()` 先做完整校验：非法的 `nasUrl`（如 `javascript:…`）不得混进白名单，
@@ -974,6 +1153,8 @@ impl Config {
                     LoadReport {
                         recovered_from_backup: false,
                         read_failed: !missing,
+                        schema_too_new: false,
+                        is_new: missing,
                     },
                 );
             }
@@ -988,6 +1169,8 @@ impl Config {
                     LoadReport {
                         recovered_from_backup: copied,
                         read_failed: false,
+                        schema_too_new: false,
+                        is_new: false,
                     },
                 );
             }
@@ -1013,7 +1196,9 @@ impl Config {
             .and_then(Value::as_u64)
             .is_some_and(|v| v > SCHEMA_VERSION as u64)
         {
-            return (Config::default(), write_backup(path, &text));
+            let mut report = write_backup(path, &text);
+            report.schema_too_new = true;
+            return (Config::default(), report);
         }
 
         match serde_json::from_value::<Config>(sanitize_config_value(value)) {
@@ -1342,6 +1527,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// NAS 地址簿：只留合法 URL、去重、名称空时取 host、最多 8 条。
+    #[test]
+    fn nas_profiles_are_validated_deduplicated_and_capped() {
+        let mut c: Config = serde_json::from_value(serde_json::json!({
+            "shell": {
+                "nasProfiles": [
+                    { "name": "家里", "url": "https://nas1.example/" },
+                    { "name": "dup", "url": "HTTPS://NAS1.EXAMPLE/" },
+                    { "name": "", "url": "http://192.168.1.10:5666/" },
+                    { "name": "bad", "url": "not a url" },
+                    { "name": "bad2", "url": "javascript:alert(1)" }
+                ]
+            }
+        }))
+        .unwrap();
+        c.normalize();
+        assert_eq!(c.shell.nas_profiles.len(), 2);
+        assert_eq!(c.shell.nas_profiles[0].name, "家里");
+        assert_eq!(c.shell.nas_profiles[1].url, "http://192.168.1.10:5666/");
+        assert_eq!(c.shell.nas_profiles[1].name, "192.168.1.10");
+
+        // 超过 8 条只保留前 8 条
+        let many: Vec<serde_json::Value> = (0..12)
+            .map(|i| serde_json::json!({ "name": format!("n{i}"), "url": format!("https://n{i}.example/") }))
+            .collect();
+        let mut c: Config = serde_json::from_value(serde_json::json!({ "shell": { "nasProfiles": many } })).unwrap();
+        c.normalize();
+        assert_eq!(c.shell.nas_profiles.len(), 8);
+    }
+
+    /// 全新安装判定：文件不存在 → `is_new`；已有文件（即使内容为空对象）→ false。
+    #[test]
+    fn missing_config_is_reported_as_first_run() {
+        let dir = temp_dir("first-run");
+        let p = dir.join("config.json");
+        let (_, report) = Config::load_with_report(&p);
+        assert!(report.is_new, "文件不存在 = 全新安装");
+        assert!(!report.read_failed);
+        std::fs::write(&p, br#"{}"#).unwrap();
+        let (_, report) = Config::load_with_report(&p);
+        assert!(!report.is_new, "已有配置文件不再算首次启动");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2403,6 +2632,34 @@ mod tests {
         assert!(stored_wallpaper_name("x.jpg", &png).ends_with(".jpg"));
         assert!(stored_wallpaper_name("x.jpeg", &png).ends_with(".jpeg"));
         assert!(stored_wallpaper_name("x.webp", &png).ends_with(".webp"));
+    }
+
+    /// 「本壳生成的壁纸文件」判据：清理旧图时只认这个形状，绝不碰用户自己放进来的文件。
+    #[test]
+    fn generated_wallpaper_names_are_recognized_strictly() {
+        let png = [0x89u8, 0x50, 0x4e, 0x47];
+        let generated = stored_wallpaper_name("My Photo.png", &png);
+        assert!(is_generated_wallpaper_name(&generated), "{generated}");
+
+        for ok in [
+            "photo-0123456789abcdef.png",
+            "my-photo-ffffffffffffffff.jpeg",
+            "wallpaper-0000000000000000.webp",
+        ] {
+            assert!(is_generated_wallpaper_name(ok), "{ok}");
+        }
+        for bad in [
+            "config.json",
+            "app.log",
+            "photo.png",                     // 没有指纹
+            "photo-xyz.png",                 // 指纹不是 hex
+            "photo-0123.png",                // 指纹太短
+            "Photo-0123456789abcdef.png",    // stem 不是小写
+            "../photo-0123456789abcdef.png", // 路径
+            "photo-0123456789abcdef.exe",    // 非图片扩展名
+        ] {
+            assert!(!is_generated_wallpaper_name(bad), "{bad}");
+        }
     }
 
     /// `local.loginWallpaperFileName` **不进** `normalize` 的过滤：用户手改的错名字要留在

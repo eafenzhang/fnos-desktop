@@ -417,6 +417,22 @@
   if (D.readyState === 'loading') D.addEventListener('DOMContentLoaded', scan);
   else scan();
 
+  /**
+   * 显式重排入口（给 `dock.js` 用）。
+   *
+   * 开关 Dock 自动隐藏会改变**内容区 padding**（`dock.js` 的预留回收），但视口尺寸不变，
+   * `onAreaResize` 会按「尺寸没变」忽略——已打开的窗口就停在旧内容盒的偏移上（约 33px）。
+   * 这里不经过尺寸比较，直接按当前内容盒重排一次，再在 settle 窗口后补正（与 resize 同一套）。
+   */
+  W.__FNOS_WINDOWPOS_REFLOW__ = function () {
+    reflow();
+    if (reflowTimer) W.clearTimeout(reflowTimer);
+    reflowTimer = W.setTimeout(function () {
+      reflowTimer = null;
+      reflow();
+    }, REFLOW_SETTLE_MS);
+  };
+
   /** 诊断口（控制台可见，页面上不画任何东西）。 */
   W.__FNOS_WINDOWPOS_STATE__ = function () {
     var nodes = [];

@@ -18,7 +18,11 @@
 <div class="app">
   <aside class="sidebar">
     <!-- T14g 修复轮 2（用户反馈「重复了」）：窗口标题已经写着「fnOS 设置」，
-         页内不再重复品牌块——侧边栏直接从分页导航开始（与参考图一致）。 -->
+         页内不再重复品牌块——侧边栏直接从搜索与分页导航开始（与参考图一致）。 -->
+    <div class="search-box">
+      <input id="settingsSearch" class="input text" type="search" spellcheck="false"
+             placeholder="搜索设置…" aria-label="搜索设置">
+    </div>
     <nav class="nav" id="nav" aria-label="设置分页">
       <button class="nav-item active" data-section="general" aria-current="page">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
@@ -49,9 +53,19 @@
   </aside>
 
   <main class="content">
+    <div id="configError" class="config-error" hidden role="alert">
+      <span id="configErrorText"></span>
+      <button class="btn" id="configErrorRetry" type="button">重试读取</button>
+    </div>
     <!-- ================= 通用 ================= -->
     <section class="panel active" data-panel="general" aria-label="通用">
-      <div class="panel-head"><h1>通用</h1><button class="btn" data-action="open-config-dir">打开配置目录</button></div>
+      <div class="panel-head">
+        <h1>通用</h1>
+        <div class="panel-actions">
+          <button class="btn" data-reset-scope="shell">恢复通用默认</button>
+          <button class="btn" data-action="open-config-dir">打开配置目录</button>
+        </div>
+      </div>
       <div class="card">
         <div class="row">
           <div class="row-main">
@@ -59,6 +73,41 @@
             <div class="row-desc">关闭主窗口只是收进托盘，程序继续在后台运行；退出请用托盘菜单。</div>
           </div>
           <div class="row-control"><button class="switch" role="switch" aria-checked="false" data-patch="shell.closeToTray" data-kind="switch" aria-label="关闭窗口时收到托盘"></button></div>
+        </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">开机自动启动</div>
+            <div class="row-desc">登录 Windows 后在托盘后台运行（不弹主窗口）；点托盘图标即可打开桌面。</div>
+          </div>
+          <div class="row-control"><button class="switch" role="switch" aria-checked="false" data-patch="shell.autoStart" data-kind="switch" aria-label="开机自动启动"></button></div>
+        </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">启动时恢复标签页</div>
+            <div class="row-desc">下次启动时重新打开上次的外部应用标签（最多 10 个；登录自启的后台启动不恢复）。</div>
+          </div>
+          <div class="row-control"><button class="switch" role="switch" aria-checked="false" data-patch="shell.restoreTabs" data-kind="switch" aria-label="启动时恢复标签页"></button></div>
+        </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">窗口置顶</div>
+            <div class="row-desc">主窗口保持在其它窗口之上；立即生效。</div>
+          </div>
+          <div class="row-control"><button class="switch" role="switch" aria-checked="false" data-patch="shell.alwaysOnTop" data-kind="switch" aria-label="窗口置顶"></button></div>
+        </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">启动时最小化到托盘</div>
+            <div class="row-desc">手动启动（快捷方式 / 开始菜单）时也只驻留托盘；下次启动生效。</div>
+          </div>
+          <div class="row-control"><button class="switch" role="switch" aria-checked="false" data-patch="shell.startMinimized" data-kind="switch" aria-label="启动时最小化到托盘"></button></div>
+        </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">全局快捷键</div>
+            <div class="row-desc">按 Ctrl+Alt+N 呼出/前置主窗口；重启程序后生效。</div>
+          </div>
+          <div class="row-control"><button class="switch" role="switch" aria-checked="false" data-patch="shell.globalHotkeyEnabled" data-kind="switch" aria-label="全局快捷键"></button></div>
         </div>
         <div class="row">
           <div class="row-main">
@@ -82,7 +131,17 @@
             <div class="row-title">桌面地址</div>
             <div class="row-desc">留空则从官网门户（fnos.net）进入；填 NAS 地址可直达桌面。</div>
           </div>
-          <div class="row-control"><input class="input text" type="text" spellcheck="false" placeholder="https://…" data-patch="shell.nasUrl" data-kind="text" aria-label="桌面地址"></div>
+          <div class="row-control">
+            <input class="input text" type="text" spellcheck="false" placeholder="https://…" data-patch="shell.nasUrl" data-kind="text" aria-label="桌面地址">
+            <button class="btn" id="nasUrlTest" type="button">测试连接</button>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">忽略 HTTPS 证书错误</div>
+            <div class="row-desc">仅用于自签证书的局域网 NAS（https://192.168.x.x）。开启后所有页面都不再校验证书，只应在可信网络使用；重启程序后生效。</div>
+          </div>
+          <div class="row-control"><button class="switch" role="switch" aria-checked="false" data-patch="shell.ignoreCertificateErrors" data-kind="switch" aria-label="忽略 HTTPS 证书错误"></button></div>
         </div>
         <div class="row">
           <div class="row-main">
@@ -99,11 +158,30 @@
           <div class="row-control"><button class="switch" role="switch" aria-checked="false" id="siteToggle" data-kind="site-toggle" aria-label="为当前站点注入"></button></div>
         </div>
       </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">NAS 地址簿</div>
+            <div class="row-desc">保存多个 NAS 地址并一键切换（不同 host 的登录态天然隔离；同一 host 的多账号仍共用一个登录）。</div>
+          </div>
+          <div class="row-control"><button class="btn" id="nasProfileSaveCurrent" type="button">保存当前地址</button></div>
+        </div>
+        <div id="nasProfileList" class="items-list" aria-label="已保存的 NAS 地址"></div>
+        <div class="row row-stack">
+          <div class="row-main">
+            <div class="nas-profile-form">
+              <input class="input text" id="nasProfileName" type="text" spellcheck="false" placeholder="名称（可选）" aria-label="NAS 名称">
+              <input class="input text" id="nasProfileUrl" type="text" spellcheck="false" placeholder="https://…" aria-label="NAS 地址">
+            </div>
+          </div>
+          <div class="row-control"><button class="btn" id="nasProfileAdd" type="button">添加</button></div>
+        </div>
+      </div>
     </section>
 
     <!-- ================= 外观 ================= -->
     <section class="panel" data-panel="appearance" aria-label="外观">
-      <div class="panel-head"><h1>外观</h1></div>
+      <div class="panel-head"><h1>外观</h1><button class="btn" data-reset-scope="mods">恢复外观与桌面默认</button></div>
       <div class="card">
         <div class="row">
           <div class="row-main">
@@ -215,7 +293,7 @@
 
     <!-- ================= 桌面 ================= -->
     <section class="panel" data-panel="desktop" aria-label="桌面">
-      <div class="panel-head"><h1>桌面</h1></div>
+      <div class="panel-head"><h1>桌面</h1><button class="btn" data-reset-scope="mods">恢复外观与桌面默认</button></div>
       <div class="card">
         <div class="row">
           <div class="row-main">
@@ -286,9 +364,12 @@
         <div class="row row-stack">
           <div class="row-main">
             <div class="row-title">检查更新</div>
-            <div class="row-desc" id="updateMessage">从 GitHub Releases 检查新版本；有新版本会自动下载。</div>
+            <div class="row-desc" id="updateMessage" aria-live="polite">从 GitHub Releases 检查新版本；有新版本会自动下载。</div>
             <div class="progress" id="updateProgress" hidden>
-              <div class="progress-bar"><span id="updateProgressFill"></span></div>
+              <div class="progress-bar" id="updateProgressBar" role="progressbar"
+                   aria-valuemin="0" aria-valuemax="100" aria-label="更新下载进度">
+                <span id="updateProgressFill"></span>
+              </div>
               <div class="progress-meta"><span id="updateProgressText">0%</span><span id="updateProgressSpeed"></span></div>
             </div>
           </div>
@@ -304,6 +385,20 @@
           </div>
           <div class="row-control"><input class="input text" type="text" spellcheck="false" placeholder="https://…" data-patch="shell.updateMirrorPrefix" data-kind="text" aria-label="下载加速镜像"></div>
         </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">启动时自动检查更新</div>
+            <div class="row-desc">启动后在后台检查并自动下载新版本；完成后托盘提示与标题栏「新版本」徽标会出现。关闭后仍可手动检查。</div>
+          </div>
+          <div class="row-control"><button class="switch" role="switch" aria-checked="false" data-patch="shell.autoCheckUpdates" data-kind="switch" aria-label="启动时自动检查更新"></button></div>
+        </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">网络代理</div>
+            <div class="row-desc">检查更新与下载都经此代理（形如 http://127.0.0.1:7890）；留空直连。地址会明文保存在 config.json，请只用可信代理。</div>
+          </div>
+          <div class="row-control"><input class="input text" type="text" spellcheck="false" placeholder="http://127.0.0.1:7890" data-patch="shell.updateProxy" data-kind="text" aria-label="网络代理"></div>
+        </div>
       </div>
     </section>
 
@@ -311,6 +406,13 @@
     <section class="panel" data-panel="advanced" aria-label="高级">
       <div class="panel-head"><h1>高级</h1></div>
       <div class="card">
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">页面代理</div>
+            <div class="row-desc">所有标签页与弹窗走此代理（http:// 或 socks5://，不含账号密码）；留空直连。重启程序后生效。</div>
+          </div>
+          <div class="row-control"><input class="input text" type="text" spellcheck="false" placeholder="http://127.0.0.1:7890" data-patch="shell.webviewProxy" data-kind="text" aria-label="页面代理"></div>
+        </div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">自定义代码</div>
@@ -361,6 +463,27 @@
         </div>
         <div class="row">
           <div class="row-main">
+            <div class="row-title">运行日志</div>
+            <div class="row-desc">app.log 记录加载失败、弹窗裁定、更新与开机自启等现场；排障时先看它。</div>
+          </div>
+          <div class="row-control"><button class="btn" data-action="open-log">查看日志</button></div>
+        </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">应用启动级设置</div>
+            <div class="row-desc">「忽略 HTTPS 证书错误」与「页面代理」在下次启动时生效；这里可以立即重启。</div>
+          </div>
+          <div class="row-control"><button class="btn" data-action="restart-app">立即重启</button></div>
+        </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">诊断信息</div>
+            <div class="row-desc">导出可回传的文本：版本 / WebView2 / 开关状态 / 加载与更新状态 / 最近日志；不含自定义代码与凭据。</div>
+          </div>
+          <div class="row-control"><button class="btn" data-action="export-diagnostics">导出诊断信息</button></div>
+        </div>
+        <div class="row">
+          <div class="row-main">
             <div class="row-title">恢复默认</div>
             <div class="row-desc">把所有设置恢复为默认值（窗口位置保留）。点一次进入确认，再点一次执行。</div>
           </div>
@@ -406,6 +529,23 @@
       </div>
     </section>
   </main>
+</div>
+
+<!-- 首次安装引导：只在 `meta.firstRun` 且本地存储没有 onboardingDone 时显示。 -->
+<div class="welcome" id="welcome" hidden role="dialog" aria-modal="true" aria-labelledby="welcomeTitle">
+  <div class="welcome-card">
+    <h2 id="welcomeTitle">欢迎使用 fnOS 桌面壳</h2>
+    <p class="welcome-desc">先告诉本壳你的 NAS 在哪里。也可以直接使用 FN Connect 门户，稍后在「通用 → 桌面地址」里配置。</p>
+    <label class="welcome-label" for="welcomeNasUrl">NAS 地址</label>
+    <input id="welcomeNasUrl" class="input text" type="text" spellcheck="false"
+           placeholder="https://192.168.1.10:5666 或 https://xxx.fnos.net">
+    <p class="welcome-hint">只接受 http(s) 地址；保存后主窗口会切到该地址。自签证书的局域网 NAS 可稍后打开「忽略 HTTPS 证书错误」。</p>
+    <div class="welcome-actions">
+      <button class="btn" id="welcomePortal">使用 FN Connect 门户</button>
+      <button class="btn" id="welcomeTest">测试连接</button>
+      <button class="btn primary" id="welcomeSave">保存并进入桌面</button>
+    </div>
+  </div>
 </div>
 <script type="module" src="settings-page.js"></script>
 </body>

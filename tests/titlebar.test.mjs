@@ -23,15 +23,34 @@ function fakeTitlebar() {
     attributes: {},
     appendChild(child) { this.children.push(child); },
     setAttribute(k, v) { this.attributes[k] = v; },
-    addEventListener(type, fn) { events.push([type, fn]); },
+    contains(node) {
+      if (this === node) return true;
+      return this.children.some((c) => (c.contains ? c.contains(node) : c === node));
+    },
+    addEventListener(type, fn) {
+      events.push([type, fn]);
+      (this._listeners ||= {})[type] = fn;
+    },
     scrollIntoView(opts) { this._scrolled = opts || {}; },
     // 真实 DOM 语义：置空 textContent 会清掉所有子节点（render 靠它做幂等）
     set textContent(v) { if (v === '') this.children.length = 0; this._text = v; },
     get textContent() { return this._text || ''; },
   });
   const bar = el('div', 'titlebar');
+  const badge = el('button', 'update-badge');
+  badge.hidden = true;
+  const newTab = el('button', 'new-tab');
+  const toast = el('div', 'tab-toast');
+  toast.hidden = true;
   const doc = {
-    _els: { titlebar: bar, tabs: el('div', 'tabs'), controls: el('div', 'controls') },
+    _els: {
+      titlebar: bar,
+      tabs: el('div', 'tabs'),
+      controls: el('div', 'controls'),
+      newTab,
+      tabToast: toast,
+      updateBadge: badge,
+    },
     body: el('body'),
     getElementById(id) { return this._els[id] || null; },
     createElement(tag) { return el(tag); },
@@ -51,6 +70,8 @@ function loadTitlebar(doc) {
   const win = {
     document: doc,
     _invokes: [],
+    setTimeout(fn) { win._toastTimer = fn; return 1; },
+    clearTimeout() {},
     __TAURI_INTERNALS__: {
       invoke(cmd, args) { win._invokes.push([cmd, args]); },
     },
@@ -244,6 +265,101 @@ test('标签溢出：激活标签滚入可见区；标题栏内 Ctrl+T/W/Tab 可
   doc._listeners.keydown(ev);
   assert.deepEqual(w._invokes[w._invokes.length - 1], ['tab_new', undefined],
     'Ctrl+T 必须新开标签');
+  ev = mk({ key: 't', shiftKey: true });
+  doc._listeners.keydown(ev);
+  assert.deepEqual(w._invokes[w._invokes.length - 1], ['tab_reopen', undefined],
+    'Ctrl+Shift+T 必须恢复最近关闭的标签');
+});
+
+test('标签状态：加载转圈 / 休眠标记 / 上限时禁用「+」/ 短提示', () => {
+  const { doc } = fakeTitlebar();
+  const w = loadTitlebar(doc);
+  w.__FNOS_TABS_SET__({
+    atLimit: true,
+    tabs: [
+      { id: 'main', title: 'MiniNas', active: false, canClose: false },
+      { id: 'tab-1', title: 'App', active: true, canClose: true, loading: true },
+      { id: 'tab-2', title: 'Reader', active: false, canClose: true, suspended: true },
+    ],
+  });
+  const host = doc.getElementById('tabs');
+  const loading = host.children.find((c) => c.dataset.tabId === 'tab-1');
+  const sleeping = host.children.find((c) => c.dataset.tabId === 'tab-2');
+  assert.ok(loading.className.includes('loading'), '正在加载的标签必须有 loading 类（显示转圈）');
+  assert.ok(loading.children.some((c) => c.className === 'tab-spinner'), '转圈节点常驻');
+  assert.ok(sleeping.className.includes('suspended'), '休眠标签必须有 suspended 类（变暗 + 月亮）');
+  assert.ok(sleeping.children.some((c) => c.className === 'tab-sleep'), '休眠标记常驻');
+  assert.ok(sleeping.title.includes('已休眠'), '休眠标签的 tooltip 要说明状态');
+  const plus = doc.getElementById('newTab');
+  assert.equal(plus.disabled, true, '达到上限时「+」必须禁用（否则点了必然失败）');
+  assert.ok(plus.title.includes('上限'));
+  // 宿主补推上限解除后恢复
+  w.__FNOS_TABS_SET__({
+    atLimit: false,
+    tabs: [{ id: 'main', title: 'MiniNas', active: true, canClose: false }],
+  });
+  assert.equal(plus.disabled, false, '上限解除后「+」恢复');
+  // 短提示：原生菜单动作结果 / invoke 失败共用
+  w.__FNOS_TOAST__('没有可恢复的标签页', 'error');
+  const toast = doc.getElementById('tabToast');
+  assert.equal(toast.hidden, false);
+  assert.equal(toast.textContent, '没有可恢复的标签页');
+  assert.ok(toast.className.includes('tab-toast'));
+  w.__FNOS_TOAST__('地址已复制', 'ok');
+  assert.ok(toast.className.includes('ok'), '成功提示用 ok 样式');
+  // 样式契约
+  assert.ok(TB_CSS.includes('.tab-spinner') && TB_CSS.includes('fnos-tab-spin'), '转圈必须有样式');
+  assert.ok(TB_CSS.includes('.tab.suspended') && TB_CSS.includes('.tab-sleep'), '休眠态必须有样式');
+  assert.ok(TB_CSS.includes('.new-tab:disabled'), '「+」禁用态必须有样式');
+  assert.ok(TB_CSS.includes('.tab-toast'), '短提示必须有样式（且落在 32px 栏内）');
+});
+
+test('中键关闭 / 标签右键菜单 / 「新版本」徽标', () => {
+  const { doc } = fakeTitlebar();
+  const w = loadTitlebar(doc);
+  w.__FNOS_TABS_SET__({
+    tabs: [
+      { id: 'main', title: 'MiniNas', active: false, canClose: false, url: 'https://nas.example/' },
+      { id: 'tab-1', title: 'App', active: true, canClose: true, url: 'https://app.example/x' },
+    ],
+  });
+  const host = doc.getElementById('tabs');
+  const tab = host.children.find((c) => c.dataset.tabId === 'tab-1');
+  assert.equal(tab.dataset.url, 'https://app.example/x', 'URL 必须随标签状态下发（复制地址用）');
+
+  // 中键关闭
+  const ev = { button: 1, target: tab, prevented: false, preventDefault() { this.prevented = true; } };
+  doc._listeners.auxclick(ev);
+  assert.equal(ev.prevented, true);
+  assert.deepEqual(w._invokes[w._invokes.length - 1], ['tab_close', { label: 'tab-1' }]);
+  // 桌面标签中键不关
+  const before = w._invokes.length;
+  doc._listeners.auxclick({ button: 1, target: host.children.find((c) => c.dataset.tabId === 'main') });
+  assert.equal(w._invokes.length, before, 'main 不可关闭');
+
+  // 右键：交给宿主弹原生菜单（只传标签 + 坐标；HTML 菜单会被 32px 的 Webview 裁掉）
+  doc._listeners.contextmenu({
+    target: tab, clientX: 10, clientY: 20, preventDefault() {},
+  });
+  assert.deepEqual(w._invokes[w._invokes.length - 1],
+    ['open_tab_menu', { label: 'tab-1', x: 10, y: 20 }]);
+  // 右键标签条空白处：label = null（原生菜单只保留「重新打开关闭的标签页」）
+  doc._listeners.contextmenu({
+    target: host, clientX: 88, clientY: 9, preventDefault() {},
+  });
+  assert.deepEqual(w._invokes[w._invokes.length - 1],
+    ['open_tab_menu', { label: null, x: 88, y: 9 }]);
+  assert.ok(!TB_HTML.includes('tab-menu'), '标题栏里不得再有会被裁剪的 HTML 菜单');
+
+  // 「新版本」徽标
+  w.__FNOS_UPDATE_SET__({ available: true, version: 'v9.9.9' });
+  const badge = doc.getElementById('updateBadge');
+  assert.equal(badge.hidden, false);
+  assert.ok(badge.title.includes('v9.9.9'));
+  badge._listeners.click({ target: badge });
+  assert.deepEqual(w._invokes[w._invokes.length - 1], ['open_settings_window', undefined]);
+  w.__FNOS_UPDATE_SET__({ available: false });
+  assert.equal(badge.hidden, true);
 });
 
 test('点击分发：标签切换 / 关闭 / 新建都带上正确的命令与参数', () => {
@@ -308,6 +424,12 @@ test('纪律：不碰页面内容、高度 32 跨语言一致、授权面精确'
     'allow-tab-new',
     'allow-tab-switch',
     'allow-tab-close',
+    'allow-tab-reopen',
+    'allow-tab-reload',
+    'allow-tab-close-others',
+    'allow-tab-suspend',
+    'allow-open-tab-menu',
+    'allow-open-settings-window',
     'allow-set-fullscreen',
   ]);
   assert.ok(!cap.permissions.some((p) => p.includes('get-config') || p.includes('open-url')),

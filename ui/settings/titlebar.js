@@ -32,13 +32,31 @@
   var FS_PATHS_ENTER = ['M2 6V2H6', 'M10 2H14V6', 'M2 10V14H6', 'M10 14H14V10'];
   var FS_PATHS_EXIT = ['M6 2V6H2', 'M10 2V6H14', 'M6 14V10H2', 'M10 14V10H14'];
 
+  /** 命令错误 → 用户能看懂的一句话（宿主返回的 Err(String) 通常是中文原文）。 */
+  function friendlyError(err) {
+    var text = String((err && (err.message || err.toString && err.toString())) || err || '');
+    if (!text || text === '[object Object]') return '操作失败，请重试';
+    if (text.indexOf('标签页已达上限') >= 0) return '标签页已达上限，请先关闭一些标签页';
+    if (text.indexOf('没有可恢复') >= 0) return '没有可恢复的标签页';
+    if (text.indexOf('标签页不存在') >= 0 || text.indexOf('标签页已关闭') >= 0) return '标签页已关闭';
+    if (text.indexOf('不可关闭') >= 0) return '桌面标签不可关闭';
+    if (text.indexOf('不可休眠') >= 0) return '这个标签不能休眠';
+    return text.length > 120 ? text.slice(0, 117) + '…' : text;
+  }
+
   var invoke = function (cmd, args) {
     var internals = W.__TAURI_INTERNALS__;
     if (!internals || typeof internals.invoke !== 'function') return;
     try {
-      internals.invoke(cmd, args);
-    } catch (_e) {
-      /* 命令失败不致命：栏还在，用户可以再点 */
+      var pending = internals.invoke(cmd, args);
+      // 命令失败必须让用户看见：标签上限 / 恢复历史为空 / 标签已被关掉，
+      // 旧实现把 Promise 丢掉，点「+」和右键菜单项没有任何反应。
+      if (pending && typeof pending.catch === 'function') {
+        pending.catch(function (err) { showToast(friendlyError(err), 'error'); });
+      }
+      return pending;
+    } catch (err) {
+      showToast(friendlyError(err), 'error');
     }
   };
 
@@ -106,6 +124,7 @@
     var name = nasName(tab.title);
     node.className = 'home' + (tab.active ? ' active' : '');
     node.title = name;
+    node.dataset.url = String(tab.url || '');
     node.setAttribute('aria-selected', tab.active ? 'true' : 'false');
     var label = childByClass(node, 'home-name');
     if (label) label.textContent = name;
@@ -113,8 +132,13 @@
 
   function updateTab(node, tab) {
     var titleText = String(tab.title == null ? tab.id : tab.title);
-    node.className = 'tab' + (tab.active ? ' active' : '');
-    node.title = titleText;
+    var cls = 'tab';
+    if (tab.active) cls += ' active';
+    if (tab.suspended) cls += ' suspended';
+    if (tab.loading) cls += ' loading';
+    node.className = cls;
+    node.title = titleText + (tab.suspended ? '（已休眠）' : '');
+    node.dataset.url = String(tab.url || '');
     node.setAttribute('aria-selected', tab.active ? 'true' : 'false');
     var label = childByClass(node, 'tab-title');
     if (label) label.textContent = titleText;
@@ -127,6 +151,7 @@
     var host = D.getElementById('tabs');
     if (!host) return;
     host.setAttribute('role', 'tablist');
+    syncNewTab(!!(state && state.atLimit));
     var home = null;
     var rest = [];
     tabs.forEach(function (tab) {
@@ -138,6 +163,7 @@
     });
     var desiredIds = (home ? ['main'] : []).concat(rest.map(function (t) { return String(t.id); }));
     var sig = JSON.stringify({
+      atLimit: !!(state && state.atLimit),
       home: home ? { title: nasName(home.title), active: !!home.active } : null,
       rest: rest.map(function (t) {
         return {
@@ -145,6 +171,8 @@
           title: String(t.title == null ? t.id : t.title),
           active: !!t.active,
           canClose: !!t.canClose,
+          loading: !!t.loading,
+          suspended: !!t.suspended,
         };
       }),
     });
@@ -180,6 +208,7 @@
     home.className = 'home' + (tab.active ? ' active' : '');
     home.dataset.tabId = 'main';
     home.dataset.action = 'switch';
+    home.dataset.url = String(tab.url || '');
     home.title = name;
     home.setAttribute('role', 'tab');
     home.setAttribute('aria-selected', tab.active ? 'true' : 'false');
@@ -201,17 +230,34 @@
   function renderTab(host, tab) {
     var item = D.createElement('div');
     var titleText = String(tab.title == null ? tab.id : tab.title);
-    item.className = 'tab' + (tab.active ? ' active' : '');
+    var cls = 'tab';
+    if (tab.active) cls += ' active';
+    if (tab.suspended) cls += ' suspended';
+    if (tab.loading) cls += ' loading';
+    item.className = cls;
     item.dataset.tabId = String(tab.id);
     item.dataset.action = 'switch';
-    item.title = titleText;
+    item.dataset.url = String(tab.url || '');
+    item.title = titleText + (tab.suspended ? '（已休眠）' : '');
     item.setAttribute('role', 'tab');
     item.setAttribute('aria-selected', tab.active ? 'true' : 'false');
     item.setAttribute('tabindex', '0');
+    // 加载转圈：常驻节点，靠 .tab.loading 控制显示（避免加载状态变化时重建节点）。
+    var spinner = D.createElement('span');
+    spinner.className = 'tab-spinner';
+    spinner.setAttribute('aria-hidden', 'true');
+    item.appendChild(spinner);
     var title = D.createElement('span');
     title.className = 'tab-title';
     title.textContent = titleText;
     item.appendChild(title);
+    // 休眠标记：常驻节点，靠 .tab.suspended 控制显示。
+    var sleep = D.createElement('span');
+    sleep.className = 'tab-sleep';
+    sleep.textContent = '☾';
+    sleep.title = '已休眠（切回时自动唤醒）';
+    sleep.setAttribute('aria-hidden', 'true');
+    item.appendChild(sleep);
     if (tab.canClose) {
       var close = D.createElement('button');
       close.className = 'tab-close';
@@ -335,7 +381,88 @@
     }
   }
 
+  // ---------- 标签右键菜单 / 中键关闭 ----------
+
+  var newTabEl = null;
+
+  /** 「+」在标签上限时禁用（宿主在每次 push_tabs 里带 atLimit）；否则点击必然失败。 */
+  function syncNewTab(atLimit) {
+    if (!newTabEl) return;
+    newTabEl.disabled = !!atLimit;
+    newTabEl.title = atLimit ? '标签页已达上限，请先关闭一些标签页' : '新建标签页';
+  }
+
+  function tabElementFrom(ev) {
+    var el = ev && ev.target;
+    while (el && el !== D.body && !(el.dataset && el.dataset.tabId)) {
+      el = el.parentElement;
+    }
+    return el && el.dataset && el.dataset.tabId ? el : null;
+  }
+
+  /** 中键关闭（浏览器语义）；桌面标签（main）不关。 */
+  function onAuxClick(ev) {
+    if (!ev || ev.button !== 1) return;
+    var el = tabElementFrom(ev);
+    if (!el || el.dataset.tabId === 'main') return;
+    try { ev.preventDefault(); } catch (_e) { /* 不可取消也照发 */ }
+    invoke('tab_close', { label: el.dataset.tabId });
+  }
+
+  /** 右键：把「哪个标签 + 右键位置」交给宿主弹**原生**菜单。
+   *
+   * 为什么不在本页画 HTML 菜单：titlebar Webview 只有 32px 高，下拉菜单会被子窗口
+   * 边界裁掉（实测生成成功但完全看不见）。原生菜单不受 Webview 裁剪。 */
+  function onContextMenu(ev) {
+    var tabsHost = D.getElementById('tabs');
+    if (!tabsHost) return;
+    var el = tabElementFrom(ev);
+    var insideTabs = false;
+    try { insideTabs = !!(tabsHost.contains && tabsHost.contains(ev.target)); } catch (_e) { insideTabs = false; }
+    if (!el && !insideTabs) return; // 右键窗口按钮/空白拖拽区不弹标签菜单
+    try { ev.preventDefault(); } catch (_e) { /* 忽略 */ }
+    invoke('open_tab_menu', {
+      label: el ? String(el.dataset.tabId || '') : null,
+      x: Number(ev.clientX) || 0,
+      y: Number(ev.clientY) || 0,
+    });
+  }
+
+  // ---------- 标题栏短提示（命令失败 / 菜单动作结果） ----------
+
+  var toastEl = null;
+  var toastTimer = null;
+
+  function showToast(text, tone) {
+    if (!toastEl) toastEl = D.getElementById ? D.getElementById('tabToast') : null;
+    if (!toastEl) return;
+    toastEl.textContent = String(text == null ? '' : text);
+    toastEl.className = 'tab-toast' + (tone === 'ok' ? ' ok' : '');
+    toastEl.hidden = false;
+    if (toastTimer !== null) W.clearTimeout(toastTimer);
+    toastTimer = W.setTimeout(function () {
+      toastEl.hidden = true;
+      toastTimer = null;
+    }, 3200);
+  }
+
   // 宿主推送口（Rust eval；单向、必须在脚本顶层就位——首条推送可能先于 boot 到达）。
+  var updateBadge = null;
+
+  /** 宿主更新状态推送：`{available, version}` → 显示/隐藏「新版本」徽标。 */
+  function setUpdateBadge(state) {
+    var el = updateBadge || (D && D.getElementById ? D.getElementById('updateBadge') : null);
+    if (!el) return;
+    var available = !!(state && state.available);
+    el.hidden = !available;
+    if (!available) return;
+    var version = String((state && state.version) || '');
+    el.title = version
+      ? `新版本 ${version} 已下载，点击打开设置`
+      : '新版本已下载，点击打开设置';
+    el.setAttribute('aria-label', el.title);
+  }
+
   function activeTabState() {
     var tabs = latestTabs && Array.isArray(latestTabs.tabs) ? latestTabs.tabs : [];
     for (var i = 0; i < tabs.length; i++) {
@@ -377,8 +504,15 @@
       titlebarSwitch(ev.shiftKey ? -1 : 1);
       return;
     }
-    if (ev.shiftKey) return;
     var lower = key.toLowerCase();
+    if (ev.shiftKey) {
+      // Ctrl+Shift+T：恢复最近关闭的标签页（与内容区 keys.js 同一语义）
+      if (lower === 't') {
+        try { ev.preventDefault(); } catch (_e) {}
+        invoke('tab_reopen');
+      }
+      return;
+    }
     if (lower === 't') {
       try { ev.preventDefault(); } catch (_e) {}
       invoke('tab_new');
@@ -416,6 +550,9 @@
   window.__FNOS_TABS_SET__ = scheduleTabs;
   window.__FNOS_WIN_MAX_SET__ = setMaxState;
   window.__FNOS_WIN_FULLSCREEN_SET__ = setFullscreenState;
+  window.__FNOS_UPDATE_SET__ = setUpdateBadge;
+  // 原生菜单动作的结果（Rust 侧 eval）；与 invoke 的失败提示共用同一块 UI。
+  window.__FNOS_TOAST__ = showToast;
 
   function boot() {
     var bar = D.getElementById('titlebar');
@@ -423,6 +560,17 @@
     bar.style.height = STRIP_H + 'px';
     renderControls();
     D.addEventListener('click', onClick);
+    updateBadge = D.getElementById('updateBadge');
+    if (updateBadge) {
+      updateBadge.addEventListener('click', function () {
+        invoke('open_settings_window');
+      });
+    }
+    // 中键关闭 + 右键（右键交给宿主弹原生菜单，本页只报「哪个标签 + 坐标」）
+    newTabEl = D.getElementById('newTab');
+    toastEl = D.getElementById('tabToast');
+    D.addEventListener('auxclick', onAuxClick);
+    D.addEventListener('contextmenu', onContextMenu);
     // 焦点在标题栏时也要有 Esc / Ctrl+T/W/Tab（内容区由 keys.js 处理）。
     D.addEventListener('keydown', onTitlebarKey);
     // 标签溢出：滚轮映射到标签区的横向滚动
@@ -438,7 +586,9 @@
     bar.addEventListener('dblclick', function (ev) {
       if (fullscreenOn) return; // 全屏下双击不得把窗口 toggle_maximize 出去
       if (ev.target.dataset && ev.target.dataset.action) return;
-      if (ev.target.closest && ev.target.closest('.tabs')) return;
+      // 双击品牌名/标签/「+」/窗口按钮都应该是它们自己的动作，不能顺带最大化窗口。
+      if (ev.target.closest
+        && ev.target.closest('.home, .tabs, .new-tab, .controls, .update-badge, .tab-toast')) return;
       invoke('plugin:window|toggle_maximize');
     });
   }

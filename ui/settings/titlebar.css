@@ -32,6 +32,8 @@ body {
 /* 「桌面」元素（最左，修复轮 6）：fnOS 品牌图标 + NAS 名称合并为一体，
  * 点击回到桌面标签；激活时高亮，永远不可关闭（main 不渲染关闭钮）。 */
 .home {
+  /* 固定不收缩：标签多到溢出时品牌名不能被挤没（.tab 有 min-width，home 原来没有）。 */
+  flex: 0 0 auto;
   display: flex; align-items: center; gap: 6px; min-width: 0;
   max-width: 144px; height: 100%; padding: 0 9px;
   color: var(--tab-fg); background: transparent; cursor: pointer;
@@ -77,6 +79,23 @@ body {
 .tab:hover .tab-close,
 .tab:focus-within .tab-close { visibility: visible; }
 .tab .tab-close:hover { background: var(--close-hover); color: #fff; }
+/* 加载转圈：常驻节点，只有 .tab.loading 时显示；不会替换标签节点（点击不被打断）。 */
+.tab-spinner {
+  display: none; flex: 0 0 auto;
+  width: 8px; height: 8px; border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-top-color: currentColor;
+  animation: fnos-tab-spin .7s linear infinite;
+}
+.tab.loading .tab-spinner { display: block; }
+@keyframes fnos-tab-spin { to { transform: rotate(360deg); } }
+/* 已休眠：文字变暗 + 月亮标记；切回时宿主自动 Resume。 */
+.tab.suspended { color: var(--dim); }
+.tab-sleep {
+  display: none; flex: 0 0 auto;
+  font-size: 11px; line-height: 1; color: var(--dim);
+}
+.tab.suspended .tab-sleep { display: inline; }
 /* 标签区与「+」之间的 1px 整高分隔线（用户参考图） */
 .bar-sep { flex: 0 0 auto; width: 1px; align-self: stretch; background: var(--bar-line); }
 .new-tab {
@@ -84,6 +103,8 @@ body {
   background: transparent; color: var(--tab-fg); font-size: 14px; cursor: pointer;
 }
 .new-tab:hover { color: var(--fg); }
+.new-tab:disabled { opacity: .35; cursor: default; }
+.new-tab:disabled:hover { color: var(--tab-fg); }
 /* 空白区域全是拖拽区（data-tauri-drag-region 由授权的 start-dragging 承接） */
 .drag-fill { flex: 1 1 auto; align-self: stretch; cursor: default; }
 /* 窗口控制：**与系统标题栏一致**（T14d 修复轮 4）——46px 整高按钮 + 系统图标字体
@@ -118,3 +139,29 @@ body {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
+
+/* 「有新版本」徽标（托盘 tooltip 之外的常驻提示；点击打开设置 → 更新） */
+.update-badge {
+  flex: none; height: 20px; margin: 0 8px 0 0; padding: 0 9px;
+  border: 1px solid #3e6ad6; border-radius: 10px;
+  background: #20346b; color: #cfe0ff;
+  font: 11px/18px "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  cursor: pointer;
+}
+.update-badge:hover { background: #2a478c; }
+.update-badge[hidden] { display: none; }
+
+/* ---------- 标题栏短提示 ----------
+ * 必须落在 32px 栏内（Webview 会裁剪），所以单行、定高、居中。 */
+.tab-toast {
+  position: fixed; z-index: 100;
+  left: 50%; top: 5px; transform: translateX(-50%);
+  max-width: min(70vw, 560px); height: 22px;
+  padding: 0 10px; border-radius: 6px;
+  background: #3a1f22; border: 1px solid #6b3036; color: #ffd7d5;
+  font: 11px/20px "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  pointer-events: none;
+}
+.tab-toast.ok { background: #1c3326; border-color: #2f6b45; color: #d6f5e2; }
+.tab-toast[hidden] { display: none; }

@@ -5,9 +5,9 @@
 // （`tauri-2.12.0/scripts/core.js:81` 用 `Object.defineProperty` 定义 `invoke`，
 // 与 `withGlobalTauri` 无关）。两条路径都试，取先可用的那条。
 //
-// 命令授权不在这里：`capabilities/default.json` 只把 12 个 `allow-*` 授予
-// label 为 `settings` 的窗口（T14b 起，含设置窗本地存储与 request_app_items），
-// 其它窗口（含远程页面）调同一命令会被 ACL 拒绝。
+// 命令授权不在这里：`capabilities/default.json` 把 `allow-*` 逐一授予
+// label 为 `settings` 的窗口（列表见该文件，含设置窗本地存储、request_app_items、
+// 更新三件套与 open_log），其它窗口（含远程页面）调同一命令会被 ACL 拒绝。
 
 /** 当前可用的 invoke 实现；都不可用时抛错（由调用方 catch 并显示到界面上）。 */
 function resolveInvoke() {
@@ -97,7 +97,7 @@ export function importWallpaper(name, dataBase64) {
 
 /**
  * 设置窗本地存储（Task 14b）：上游 `chrome.storage.local` 里**本壳配置模型没有对应字段**的
- * 那部分扩展本地状态（目前只有更新检查状态 `updateCheckState`）。
+ * 那部分扩展本地状态（目前：首次引导 `onboardingDone`；历史上的 `updateCheckState`）。
  *
  * 宿主侧落在配置目录的 `local-store.json`，值是**字符串**（上游存的是对象，由
  * `ui/settings/chrome-shim.js` 自己 JSON 编码），并且有键名形状 / 单值 64 KiB / 总量 256 KiB /
@@ -119,19 +119,24 @@ export function setLocalStore(patch) { return invoke('set_local_store', { patch 
  */
 export function requestAppItems() { return invoke('request_app_items'); }
 
+/**
+ * 设置 → 高级「查看日志」：用 notepad 打开配置目录里的 `app.log`。
+ *
+ * 路径由宿主解析（不接收参数）；只是「打开一个固定文件」，不是任意文件打开器。
+ */
+export function openLog() { return invoke('open_log'); }
+/** 立即重启程序（证书 / 页面代理等启动级设置生效）。 */
+export function restartApp() { return invoke('restart_app'); }
+/** 测试 NAS 地址连通性（DNS / TCP / TLS / HTTP，宿主用 curl 分阶段判定）。 */
+export function testConnection(url) { return invoke('test_connection', { url }); }
+/** 导出诊断信息（版本 / 开关状态 / 加载与更新状态 / 最近日志；不含自定义代码与凭据）。 */
+export function exportDiagnostics() { return invoke('export_diagnostics'); }
+
 // ---------- 检查更新（T14g：设置页 → 更新） ----------
 //
 // 三条命令都只授设置窗（`capabilities/default.json`）。状态由宿主写在内存里：
 // `get_update_state` 只读轮询，`start_update_check` 开一轮检查/下载（重入闸门 +
 // 阻塞线程池），`install_update` 安装**状态里**已下载好的包（设置页传不进任何路径）。
-
-/**
- * 打开**上游完整设置**（T14g 修复轮 1：从设置页分拆出来的独立窗口，`upstream.html`）。
- *
- * 上游那套 popup UI 体量大（2000+ 行脚本 + 整套样式），放在设置页里会让打开变慢；
- * 独立窗口按需创建、关掉即销毁，设置页本身不受影响。命令只授设置窗，remote-deny 里拒绝。
- */
-export function openUpstreamSettings() { return invoke('open_upstream_settings'); }
 
 /** 读更新状态（设置页按 `UPDATE_POLL_MS` 轮询，渲染实时下载进度）。 */
 export function getUpdateState() { return invoke('get_update_state'); }

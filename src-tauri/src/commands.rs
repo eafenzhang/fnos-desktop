@@ -35,6 +35,17 @@ const MAX_OPEN_TABS: usize = 24;
 const POPUP_RATE_WINDOW_MS: u64 = 10_000;
 const POPUP_RATE_MAX: usize = 5;
 
+/// 同时存在的原生弹窗上限。
+///
+/// 速率限制只「降速」不「封顶」：页面每 10 秒开 5 个、且永不关闭，几分钟就能把
+/// WebView2 句柄/内存吃光（`MAX_OPEN_TABS` 只约束标签页）。8 个覆盖多级 OAuth 的正常
+/// 动线，同时给脚本一个硬上限。
+const MAX_OPEN_POPUPS: usize = 8;
+
+/// 配置会话级只读时，所有写命令统一返回这句（设置页把它显示在 toast 里）。
+const CONFIG_READ_ONLY_MSG: &str = "本次启动的配置是只读的（config.json 读取失败或版本比本程序新）。\
+为避免覆盖原文件，修改不会保存；请关闭程序后检查配置目录里的 config.json / .bak。";
+
 /// 内置错误页的资产名（相对 `tauri.conf.json` 的 `frontendDist` = `../ui/settings`）。
 ///
 /// brief 写的是 `src-tauri/src/error_page.html`，但 `WebviewUrl::App` 只能解析**应用资产**，
@@ -66,6 +77,10 @@ pub const PROBE_TITLE_PREFIX: &str = "FNOSPROBE:";
 /// 「页面 → 宿主」通道就是 `document.title`（不占任何 IPC 授权），沿用它能省掉
 /// `with_webview` + WebView2 COM 的一整层 unsafe。
 pub const KEY_TITLE_PREFIX: &str = "FNOSKEY:";
+
+/// 内置错误页「立即重试」的控制标题（错误页没有 IPC 权限，只能用同一条标题通道）。
+/// 只在内置错误页所在的主 Webview、且 `load.error_page == true` 时接受。
+pub const RETRY_TITLE: &str = "FNOSRETRY:retry";
 
 /// 快捷键的最小生效间隔（毫秒）。
 ///
@@ -140,6 +155,16 @@ pub struct AppState {
     /// 是**会话级**状态，不随 `set_config` / `reset_config` 复位——用户要的是「这次启动发生过
     /// 配置损坏」这个事实，而不是「当前这份配置是否完好」。
     pub recovered_from_backup: AtomicBool,
+    /// 本次会话是否**禁止所有配置写盘**：`config.json` 读失败（可能是临时占用/权限），
+    /// 或 `schemaVersion` 比本程序新（本版本无法安全解释，保存会丢掉未知字段）。
+    ///
+    /// 启动路径原本只对「读失败」当场不写盘；后续的 `set_config` / `reset_config` /
+    /// `save_window_geom` 仍会把内存里的默认配置整份覆盖回磁盘——「新版本回滚」和
+    /// 「共享冲突」都会变成不可逆的配置丢失。所有写盘入口统一检查这一位。
+    pub config_read_only: AtomicBool,
+    /// 本次启动是否**全新安装**（`config.json` 不存在）。用于首次启动自动打开设置窗
+    /// 与欢迎层；会话级，不随保存配置复位。
+    pub first_run: AtomicBool,
     /// 最近一次**通过校验**的页面上报（Task 13a；见 [`crate::report`]）。
     ///
     /// **只在内存里**：不落盘、不进 `Config`、不给页面回执。它是「页面声称注入链已触发」的
@@ -162,6 +187,10 @@ pub struct AppState {
     /// [`drop_report_if_document_changed`] / [`get_page_report`]）。分片本身还有片数、单片字节、
     /// 累计字节与时间窗口四道硬上限——半截载荷永远不会被当成一条完整上报。
     pub chunk_report: Mutex<Option<report::ChunkAssembly>>,
+    /// 最近关闭的外部应用标签（浏览器语义的「重新打开关闭的标签页」，上限 10）。
+    pub closed_tabs: Mutex<Vec<ClosedTab>>,
+    /// 已被手动休眠（WebView2 TrySuspend）的标签；切回时自动 Resume。
+    pub suspended_tabs: Mutex<std::collections::HashSet<String>>,
     /// 标签页注册表（T14d）：主窗口里的标签条状态。`order` 是创建顺序（首项恒为
     /// `"main"`——fnOS 主页那一个，**不可关闭**），`titles` 是各标签的显示标题
     /// （来自 `document.title`），`active` 是当前显示的标签 label。
@@ -175,6 +204,12 @@ pub struct AppState {
     /// 只增不减：页面 `window.close()` 走 WebView2 的 `WindowCloseRequested`，窗口会被
     /// 原生销毁而 tauri 的 label 注册表未必立刻释放——永不复用 label 就不会撞上残留项。
     pub next_popup: AtomicU64,
+    /// 标题联动的合并闸门（见 [`schedule_title_sync`]）。
+    ///
+    /// `document.title` 是页面完全可控的：两个标题交替写就能把「每次事件都
+    /// `push_tabs` + `SetWindowText`」变成页面驱动的 UI 放大器。这里保证同一时刻最多
+    /// 只有一个延迟同步任务在跑，任务醒来后读**当前**状态补推最后一次。
+    pub title_sync_scheduled: AtomicBool,
     /// 最近弹窗请求的时间戳（Unix 毫秒），用于 [`POPUP_RATE_WINDOW_MS`] 限速。
     ///
     /// 只保留时间窗内的条目（每次请求前 prune），所以长度上限就是
@@ -222,6 +257,9 @@ pub struct TabState {
     pub order: Vec<String>,
     pub titles: HashMap<String, String>,
     pub active: String,
+    /// 正在加载的标签（`PageLoadEvent::Started` 置位、`Finished` 清除）。
+    /// 只用于标签条上的转圈指示；页面卡住时不会误报「已完成」。
+    pub loading: std::collections::HashSet<String>,
 }
 
 impl TabState {
@@ -230,8 +268,17 @@ impl TabState {
             order: vec![MAIN_WINDOW.to_string()],
             titles: HashMap::new(),
             active: MAIN_WINDOW.to_string(),
+            loading: std::collections::HashSet::new(),
         }
     }
+}
+
+/// 最近关闭的一个外部应用标签（Ctrl+Shift+T 恢复用）。
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedTab {
+    pub url: String,
+    pub title: String,
 }
 
 /// 主窗口一次加载所处的阶段（Task 11）。
@@ -487,6 +534,13 @@ pub struct Meta {
     /// 本次会话是否从 `config.json.bak` 恢复过（Task 11 / spec §12.3 的「配置损坏」一行）。
     /// 设置窗状态条据此**回显**，而不是让一次静默回退只留在磁盘上的 `.bak` 里。
     pub recovered_from_backup: bool,
+    /// 登录壁纸的字节上限。设置页在读文件**之前**做预检（避免把几十 MB 的照片整份读成
+    /// base64 才收到宿主拒绝）；数值的唯一来源仍是 `config::MAX_WALLPAPER_BYTES`，
+    /// 这里只做转发，设置页不得再复制一份数值。
+    pub max_wallpaper_bytes: usize,
+    /// 本次启动是否全新安装（`config.json` 原本不存在）。设置页据此展示首次引导层；
+    /// 是否已经引导过由 `local-store.json` 的 `onboardingDone` 决定。
+    pub first_run: bool,
 }
 
 /// 随包合规件在**本次运行**下的真实路径（spec §10：分发必须保留许可全文）。
@@ -556,6 +610,10 @@ fn recovered_from_backup<R: Runtime>(app: &AppHandle<R>) -> bool {
         .load(Ordering::SeqCst)
 }
 
+fn first_run<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.state::<AppState>().first_run.load(Ordering::SeqCst)
+}
+
 /// 组装 IPC 返回的配置视图。
 ///
 /// 刻意**不**接收 `AppHandle`：`config_view` 用不到 app 句柄（`tauri::webview_version()`
@@ -566,6 +624,7 @@ fn config_view(
     cfg: &Config,
     recovered_from_backup: bool,
     compliance: &CompliancePaths,
+    first_run: bool,
 ) -> ConfigView {
     ConfigView {
         schema_version: cfg.schema_version,
@@ -588,6 +647,8 @@ fn config_view(
             license_path: compliance.license.clone(),
             notice_path: compliance.notice.clone(),
             recovered_from_backup,
+            max_wallpaper_bytes: config::MAX_WALLPAPER_BYTES,
+            first_run,
         },
     }
 }
@@ -596,7 +657,12 @@ fn config_view(
 pub fn get_config<R: Runtime>(app: AppHandle<R>) -> ConfigView {
     let cfg = current(&app);
     let recovered = recovered_from_backup(&app);
-    config_view(&cfg, recovered, &CompliancePaths::resolve(&app))
+    config_view(
+        &cfg,
+        recovered,
+        &CompliancePaths::resolve(&app),
+        first_run(&app),
+    )
 }
 
 #[tauri::command]
@@ -605,7 +671,10 @@ pub fn set_config<R: Runtime>(
     state: State<'_, AppState>,
     patch: Value,
 ) -> Result<SetResult, String> {
-    let (cfg, needs_reload) = {
+    if state.config_read_only.load(Ordering::SeqCst) {
+        return Err(CONFIG_READ_ONLY_MSG.into());
+    }
+    let (prev, cfg, needs_reload) = {
         let mut guard = state.config.lock().unwrap();
         let prev = guard.clone();
         let mut merged: Value = serde_json::to_value(&*guard).map_err(|e| e.to_string())?;
@@ -623,11 +692,25 @@ pub fn set_config<R: Runtime>(
         // 设置窗显示已关闭、页面上却还在生效，直到用户下次重启。
         let needs_reload = payload_changed(&prev, &next);
         *guard = next.clone();
-        (next, needs_reload)
+        (prev, next, needs_reload)
     };
 
     let path = Config::config_path();
     cfg.save(&path).map_err(|e| e.to_string())?;
+    // 配置已落盘后再同步注册表：保存失败时不该留下「Run 值改了、配置没改」的分叉。
+    sync_autostart(&prev, &cfg);
+    if prev.shell.always_on_top != cfg.shell.always_on_top {
+        if let Some(w) = app.get_window(MAIN_WINDOW) {
+            let _ = w.set_always_on_top(cfg.shell.always_on_top);
+        }
+    }
+    // 壁纸文件名真的换了（或清空）→ 清理本壳生成的旧文件；配置已经指向新名字，安全。
+    if prev.local.login_wallpaper_file_name != cfg.local.login_wallpaper_file_name {
+        cleanup_wallpapers(
+            &paths::config_dir(),
+            cfg.local.login_wallpaper_file_name.as_deref(),
+        );
+    }
 
     apply_to_page(&app, &cfg);
     Ok(SetResult {
@@ -635,6 +718,7 @@ pub fn set_config<R: Runtime>(
             &cfg,
             recovered_from_backup(&app),
             &CompliancePaths::resolve(&app),
+            first_run(&app),
         ),
         needs_reload,
     })
@@ -661,28 +745,55 @@ fn merge(base: &mut Value, patch: Value) {
 /// 初始化脚本是 WebView2 的 `AddScriptToExecuteOnDocumentCreated`，注册到活 webview 上之后
 /// **换不掉**（gap (a)），所以凡是进了这份脚本、又不在免刷新通道里的键，变了就必须重建。
 ///
-/// 四个键（判据全部在 `normalize()` 之后比较，非法值被夹成默认值时不白重建）：
+/// 判据全部在 `normalize()` 之后比较，非法值被夹成默认值时不白重建：
 ///
 /// 1. `shell.injectEnabled`：决定脚本注册不注册（关掉 = 一个字节都不注册）；
-/// 2. `shell.homeUrl`：决定建窗地址；
-/// 3. `injector::perfect_icon_enabled`：决定 14 个 PNG 要不要进载荷（约 +1.0 MiB）。
+/// 2. **解析后的主地址**（`resolve_main_url`：`nasUrl` 优先于 `homeUrl`）：决定建窗地址。
+///    只比 `homeUrl` 会漏掉「设置页改了桌面地址（`nasUrl`）却要重启才生效」——T14e 起
+///    `nasUrl` 就是直达 NAS 的入口，它变了必须重建；
+/// 3. **运行时 origin 闸门集合**（`shell_origins`）：`wrap_origin_script` 把这份清单
+///    烘焙进初始化脚本，`enabledOrigins`（设置页的「为当前站点注入」）与地址的 origin
+///    都属于它。漏掉它的表现是「开关保存了、页面还是原生样式，状态条却显示已识别」；
+/// 4. `injector::perfect_icon_enabled`：决定 14 个 PNG 要不要进载荷（约 +1.0 MiB）。
 ///    注意它比的是**开关状态**——逐项键（scaleSelected / redrawKeys / redrawMap 的具体取值）
 ///    不是载荷结构，经 `apply_to_page` 即时生效，不需要重建；
-/// 4. `local.loginWallpaperFileName`：决定从配置目录读哪个文件、以什么键嵌进 `binaryAssets`。
+/// 5. `local.loginWallpaperFileName`：决定从配置目录读哪个文件、以什么键嵌进 `binaryAssets`。
 ///    导入路径落盘的名字带内容指纹（`config::stored_wallpaper_name`），所以「换了图」
 ///    必然表现为「名字变了」，比较文件名就够。
 ///
-/// **故意不在判据里**的：`shell.dockAutoHide` 与 `shell.keepAliveMinutes`（`dock.js` /
-/// `keepalive.js` 在活页面上由 `apply_to_page` 的 `__FNOS_APPLY_SHELL__` 即时切换），以及
-/// `mods.*` 的全部字段（同样走免刷新通道）。
+/// **故意不在判据里**的：`shell.dockAutoHide` / `shell.keepAliveMinutes` / `shell.autoStart`
+/// （前两个在活页面上由 `apply_to_page` 的 `__FNOS_APPLY_SHELL__` 即时切换，后者只碰注册表），
+/// `shell.ignoreCertificateErrors` / `shell.webviewProxy`（进程级 WebView2 环境变量，
+/// 只在启动时设置，设置页明确提示「重启后生效」），以及 `mods.*` 的其余字段
+/// （同样走免刷新通道）。
 ///
 /// 抽成函数是为了让 `set_config` 与 `reset_config` **不可能分叉**：这两条路径的判据分叉过一次
 /// （reset 少了后两项），表现是「恢复了默认设置，但图标/壁纸要重启才消失」。
 fn payload_changed(prev: &Config, next: &Config) -> bool {
-    next.shell.inject_enabled != prev.shell.inject_enabled
-        || next.shell.home_url != prev.shell.home_url
+    if next.shell.inject_enabled != prev.shell.inject_enabled
         || injector::perfect_icon_enabled(next) != injector::perfect_icon_enabled(prev)
         || next.local.login_wallpaper_file_name != prev.local.login_wallpaper_file_name
+    {
+        return true;
+    }
+    if resolve_main_url(prev, None).as_str() != resolve_main_url(next, None).as_str() {
+        return true;
+    }
+    let mut prev_origins = shell_origins(prev);
+    let mut next_origins = shell_origins(next);
+    prev_origins.sort_unstable();
+    next_origins.sort_unstable();
+    prev_origins != next_origins
+}
+
+/// 配置里的开机自启变了 → 同步注册表（失败只落日志，不阻断配置保存）。
+///
+/// 只比布尔值：`set_config` 每次保存都会走到这里，不该在没改动的设置上反复 spawn
+/// `reg.exe`。注册表内容本身由 [`crate::autostart`] 保证幂等。
+fn sync_autostart(prev: &Config, next: &Config) {
+    if prev.shell.auto_start != next.shell.auto_start {
+        crate::autostart::sync_at_startup(next.shell.auto_start);
+    }
 }
 
 /// 把 `mods` / `local` 推给页面（免刷新）。
@@ -766,13 +877,16 @@ pub fn init_script_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) -> Strin
 ///
 /// gap (a)：`inject_enabled=false` 时 `build_init_script` 返回空串，此时**不注册**空脚本
 /// ——「关掉注入」在 WebView2 里不留任何已注册脚本，这是「取消勾选能真正停掉注入」的前提。
+///
+/// `start_visible=false` 用于开机自启（`--minimized`）：窗口与 WebView 照常创建、页面照常
+/// 加载（保活与上报都在跑），只是不显示——托盘图标是唯一入口，点它再显示主窗口。
 pub fn build_main_window<R: Runtime>(
     app: &AppHandle<R>,
     url: tauri::Url,
     cfg: &Config,
+    start_visible: bool,
 ) -> tauri::Result<tauri::Window<R>> {
-    // 首启路径：建窗即可见（`start_visible = true`）。
-    build_main_window_with(app, url, cfg, true)
+    build_main_window_with(app, url, cfg, start_visible)
 }
 
 /// `build_main_window` 的实体；`start_visible = false` 供重建路径使用——旧的隐藏 / 最小化
@@ -811,7 +925,8 @@ fn build_main_window_with<R: Runtime>(
         // T14d 修复轮 7（用户报「标题栏下面的线条」）：窗口背景钉成标题栏同色。
         // 无边框窗口未设背景时 Windows 用默认白底——标题栏 Webview 与内容 Webview 之间
         // 任何 1px 的合成缝都会露出白线；背景与栏同色后，缝与栏同色 = 视觉无线。
-        .background_color(tauri::window::Color(0x1b, 0x1c, 0x1e, 0xff));
+        .background_color(tauri::window::Color(0x1b, 0x1c, 0x1e, 0xff))
+        .always_on_top(cfg.shell.always_on_top);
     // 位置建窗时就带上（T14c 修复轮 20）：不让窗口先在 OS 默认位置落脚再跳。
     match (cfg.shell.window.x, cfg.shell.window.y) {
         (Some(x), Some(y)) if x > -10000.0 && y > -10000.0 => {
@@ -823,6 +938,9 @@ fn build_main_window_with<R: Runtime>(
         builder = builder.visible(false);
     }
     let window = builder.build()?;
+    // 保存的坐标可能落在**当前不存在**的显示器上（拔掉副屏 / 改分辨率 / 远程桌面换尺寸）。
+    // 只有在没有任何显示器工作区能接住它时才回正；正常路径一个像素都不动。
+    ensure_window_on_screen(&window);
 
     // 标签页状态复位：重建出来的窗口永远只有一个 `main` 标签（T14d）。
     //
@@ -833,6 +951,9 @@ fn build_main_window_with<R: Runtime>(
         let state = app.state::<AppState>();
         *state.tabs.lock().unwrap() = TabState::with_main();
         state.open_tabs.lock().unwrap().clear();
+        // 旧窗口里的 tab-N 已全部销毁；休眠集合若不清，重建后同 label 虽不会复用，
+        // 但集合会无界累积。
+        state.suspended_tabs.lock().unwrap().clear();
         // 新建的标题栏是全新的 Webview：最大化字形状态必须重推一次。
         state.last_maximized.store(0, Ordering::SeqCst);
     }
@@ -869,6 +990,8 @@ fn build_main_window_with<R: Runtime>(
         LogicalPosition::new(0.0, TAB_STRIP_H),
         LogicalSize::new(lw, lh - TAB_STRIP_H),
     )?;
+    // 渲染进程崩溃恢复（主标签）。
+    install_process_failed_guard(app, MAIN_WINDOW);
 
     // 「加载完成」迟迟不来就切错误页（spec §12.3）。看门狗是**独立线程**，睡满即自行退出；
     // 它靠 `generation` 判断自己是否还属于当前这一轮，所以重建 / 自动重试不会留下会误触发
@@ -886,6 +1009,663 @@ fn logical_inner_size<R: Runtime>(window: &tauri::Window<R>) -> Result<(f64, f64
     let size = window.inner_size()?;
     let scale = window.scale_factor()?;
     Ok((size.width as f64 / scale, size.height as f64 / scale))
+}
+
+/// 「看得见」的最小重叠：窗口与某个显示器工作区至少要有这么多物理像素相交。
+///
+/// 只留一两个像素的窗口等于找不到：标题栏拖不动、任务栏预览也定位不到。64×32 是
+/// 「至少能点中标题栏一截」的下限（窗口最小尺寸本身是 480×360）。
+const MIN_VISIBLE_W: i32 = 64;
+const MIN_VISIBLE_H: i32 = 32;
+
+/// 物理像素矩形（窗口的 `outer_position/outer_size` 与显示器 `work_area` 同一坐标系）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PhysRect {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+}
+
+/// 两个矩形（物理像素）是否有足够的可见重叠。
+fn rect_has_visible_overlap(window: PhysRect, monitor: PhysRect) -> bool {
+    let left = window.x.max(monitor.x);
+    let top = window.y.max(monitor.y);
+    let right = window
+        .x
+        .saturating_add(window.w as i32)
+        .min(monitor.x.saturating_add(monitor.w as i32));
+    let bottom = window
+        .y
+        .saturating_add(window.h as i32)
+        .min(monitor.y.saturating_add(monitor.h as i32));
+    let overlap_w = (right - left).max(0);
+    let overlap_h = (bottom - top).max(0);
+    overlap_w >= MIN_VISIBLE_W && overlap_h >= MIN_VISIBLE_H
+}
+
+/// 保存的窗口位置可能属于一块**当前不存在**的显示器（拔掉副屏 / 改分辨率 / 远程桌面
+/// 换尺寸）。`normalize` 只夹尺寸，不管坐标（坐标的 -32000 哨兵在保存侧已经跳过），
+/// 所以这里在建窗后做一次真正的可见性判定：没有任何工作区接住它时回正到主屏中心。
+///
+/// 正常路径（窗口落在某块屏幕内）**一个像素都不动**——不引入任何启动跳位。
+/// 判定用物理像素：`outer_position` 与 `Monitor::work_area()` 是同一个坐标系，
+/// 不受跨屏 DPI 换算影响。
+fn ensure_window_on_screen<R: Runtime>(window: &tauri::Window<R>) {
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+        return;
+    };
+    let Ok(monitors) = window.available_monitors() else {
+        return;
+    };
+    if monitors.is_empty() {
+        return;
+    }
+    let window_rect = PhysRect {
+        x: pos.x,
+        y: pos.y,
+        w: size.width,
+        h: size.height,
+    };
+    let visible = monitors.iter().any(|m| {
+        let area = m.work_area();
+        rect_has_visible_overlap(
+            window_rect,
+            PhysRect {
+                x: area.position.x,
+                y: area.position.y,
+                w: area.size.width,
+                h: area.size.height,
+            },
+        )
+    });
+    if !visible {
+        flog!(
+            "[fnos] 保存的窗口位置不在任何显示器工作区内（{}×{} @ {},{}），回正到主屏中心",
+            size.width,
+            size.height,
+            pos.x,
+            pos.y
+        );
+        let _ = window.center();
+    }
+}
+
+/// 自签证书 NAS 的 WebView2 浏览器参数。
+///
+/// 只给**承载远程内容**的 Webview 用（main / tab-* / popup-*）；titlebar、设置窗、错误页
+/// 都是本地资产，不经过证书校验，也不该被这个开关影响。参数只在创建 Webview 时生效，
+/// 所以开关变更会进入 `payload_changed` → 重建主窗口。
+const IGNORE_CERTIFICATE_ARGS: &str = "--ignore-certificate-errors";
+
+/// 校验页面代理：只接受 `http://` / `https://` / `socks5://` + host[:port]，
+/// 不允许空白/控制字符（否则一个字符串就能注入别的 Chromium 开关）、路径、凭据。
+/// 返回规范化的 `scheme://host:port`。
+fn validate_webview_proxy(raw: &str) -> Result<Option<String>, String> {
+    let p = raw.trim();
+    if p.is_empty() {
+        return Ok(None);
+    }
+    if p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("代理地址不得包含空白或控制字符".into());
+    }
+    let u = url::Url::parse(p).map_err(|_| "代理地址不是合法 URL".to_string())?;
+    if !matches!(u.scheme(), "http" | "https" | "socks5") {
+        return Err(format!(
+            "页面代理只支持 http/https/socks5（实际 {}）",
+            u.scheme()
+        ));
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("代理地址不得携带用户名密码（WebView2 不支持 URL 内嵌凭据）".into());
+    }
+    let host = u
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "代理地址缺少主机名".to_string())?;
+    if !(u.path().is_empty() || u.path() == "/") {
+        return Err("代理地址不应包含路径".into());
+    }
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err("代理地址不应包含查询串或片段".into());
+    }
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Ok(Some(format!("{}://{}{}", u.scheme(), host, port)))
+}
+
+/// 启动时把证书 / 页面代理参数写进**进程级** `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`。
+///
+/// 为什么不能逐 Webview 传：WebView2 要求同一用户数据目录下的所有 Webview 环境选项一致；
+/// 实测把 `--ignore-certificate-errors` 只给主 Webview 会在创建时返回
+/// `HRESULT(0x8007139F)`，整个应用启动失败。环境变量在第一个 Webview 创建前设置，
+/// 对所有 Webview（含标题栏 / 设置窗，都是本地资产）统一生效。
+///
+/// 参数只包含经过校验的布尔开关与规范化的代理地址，不含用户可注入的任意文本。
+pub fn install_webview_browser_args(cfg: &Config) {
+    if let Some(args) = additional_browser_args(cfg) {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &args);
+        flog!("[fnos] WebView2 附加参数：{args}");
+    }
+}
+
+/// 内容 Webview 的 Chromium 参数（证书 + 页面代理）。无效代理只记日志并忽略，
+/// 不让一个设置项把**所有**页面变成打不开。
+pub(crate) fn additional_browser_args(cfg: &Config) -> Option<String> {
+    let mut args: Vec<String> = Vec::new();
+    if cfg.shell.ignore_certificate_errors {
+        args.push(IGNORE_CERTIFICATE_ARGS.to_string());
+    }
+    match validate_webview_proxy(&cfg.shell.webview_proxy) {
+        Ok(Some(proxy)) => {
+            args.push(format!("--proxy-server={proxy}"));
+            // 本地 UI（titlebar / 设置页）走 Tauri 的本地资产协议，绝不能绕进代理。
+            args.push("--proxy-bypass-list=localhost;127.0.0.1;tauri.localhost".to_string());
+        }
+        Ok(None) => {}
+        Err(e) => flog!("[fnos] 页面代理配置无效，已忽略：{e}"),
+    }
+    if args.is_empty() {
+        None
+    } else {
+        Some(args.join(" "))
+    }
+}
+
+/// 给一个内容 Webview 挂 WebView2 `ProcessFailed` 事件：渲染进程崩溃/无响应时自动恢复。
+///
+/// Tauri 没有直接暴露这个事件，但 `with_webview` 能拿到 `ICoreWebView2Controller`；
+/// `webview2-com` 的 `ProcessFailedEventHandler` 用来挂 COM 回调。恢复策略：
+/// - 先对当前 URL 发一次 `navigate`（WebView2 会重建渲染进程；标签内容不丢）；
+/// - 主标签如果 navigate 失败，再走 `recreate_main_window`；
+/// - 同一 label 5 分钟内最多 3 次，避免崩溃循环把 CPU 打满。
+#[cfg(windows)]
+fn install_process_failed_guard<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
+    use webview2_com::ProcessFailedEventHandler;
+
+    let Some(webview) = app.get_webview(label) else {
+        return;
+    };
+    let app_for_cb = app.clone();
+    let label_for_cb = label.to_string();
+    let attached = webview.with_webview(move |platform| {
+        let controller = platform.controller();
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(core) => core,
+            Err(e) => {
+                flog!("[fnos] 渲染崩溃恢复：拿不到 CoreWebView2（{label_for_cb}）：{e}");
+                return;
+            }
+        };
+        let app_for_handler = app_for_cb.clone();
+        let label_for_handler = label_for_cb.clone();
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+            let kind_value = args
+                .as_ref()
+                .and_then(|a| unsafe { a.ProcessFailedKind(&mut kind).ok() })
+                .map(|_| kind.0)
+                .unwrap_or(-1);
+            flog!(
+                "[fnos] WebView 渲染进程异常（{label_for_handler}，kind={kind_value}），尝试恢复"
+            );
+            recover_webview_after_failure(&app_for_handler, &label_for_handler);
+            Ok(())
+        }));
+        let mut token = 0;
+        if let Err(e) = unsafe { core.add_ProcessFailed(&handler, &mut token) } {
+            flog!("[fnos] 渲染崩溃恢复：挂 ProcessFailed 失败（{label_for_cb}）：{e}");
+        }
+    });
+    if let Err(e) = attached {
+        flog!("[fnos] 渲染崩溃恢复：with_webview 失败（{label}）：{e}");
+    }
+}
+
+#[cfg(not(windows))]
+fn install_process_failed_guard<R: Runtime>(_app: &AppHandle<R>, _label: &str) {}
+
+/// 同一标签的恢复频次限制（5 分钟内最多 3 次）。
+#[cfg(windows)]
+fn crash_recovery_allowed(label: &str) -> bool {
+    use std::sync::OnceLock;
+    static LIMITER: OnceLock<Mutex<HashMap<String, (u32, u64)>>> = OnceLock::new();
+    let now = now_unix_ms();
+    let limiter = LIMITER.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = limiter.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(label.to_string()).or_insert((0, 0));
+    if now.saturating_sub(entry.1) > 5 * 60_000 {
+        *entry = (1, now);
+    } else {
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+    }
+    entry.0 <= 3
+}
+
+#[cfg(windows)]
+fn recover_webview_after_failure<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if !crash_recovery_allowed(label) {
+        flog!("[fnos] 渲染进程反复崩溃（{label}），已停止自动恢复；请手动重新加载");
+        return;
+    }
+    let app = app.clone();
+    let label = label.to_string();
+    // WebView2 的事件回调在 UI 线程上；延迟到回调之外再导航/重建。
+    let spawned = std::thread::Builder::new()
+        .name("fnos-render-recover".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            if let Some(webview) = app.get_webview(&label) {
+                if let Ok(url) = webview.url() {
+                    if webview.navigate(url.clone()).is_ok() {
+                        flog!("[fnos] 渲染进程恢复：已重新导航 {label} → {url}");
+                        return;
+                    }
+                }
+            }
+            if label == MAIN_WINDOW {
+                if let Err(e) = recreate_main_window(&app, None) {
+                    flog!("[fnos] 渲染进程恢复：重建主窗口失败：{e}");
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        flog!("[fnos] 渲染进程恢复线程启动失败：{e}");
+    }
+}
+
+/// 手动休眠一个后台标签（WebView2 `TrySuspend`，释放渲染进程内存）。
+///
+/// 只允许外部应用标签；`main`（桌面/保活）与 titlebar 不允许。切回该标签时
+/// [`activate_tab`] 会自动 `Resume`。`TrySuspend` 在有音频播放/活动下载时可能失败，
+/// 结果只落日志，不弹 UI。
+#[cfg(windows)]
+fn suspend_webview<R: Runtime>(app: &AppHandle<R>, label: &str) -> Result<(), String> {
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::ICoreWebView2_3,
+        TrySuspendCompletedHandler,
+    };
+    use windows::core::Interface;
+
+    let Some(webview) = app.get_webview(label) else {
+        return Err(format!("标签页不存在：{label}"));
+    };
+    let app_for_cb = app.clone();
+    let label_for_cb = label.to_string();
+    let attached = webview.with_webview(move |platform| {
+        let controller = platform.controller();
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(core) => core,
+            Err(e) => {
+                flog!("[fnos] 标签休眠：拿不到 CoreWebView2（{label_for_cb}）：{e}");
+                return;
+            }
+        };
+        let webview3 = match core.cast::<ICoreWebView2_3>() {
+            Ok(w) => w,
+            Err(e) => {
+                flog!("[fnos] 标签休眠：WebView2 版本不支持 TrySuspend：{e}");
+                return;
+            }
+        };
+        let label_for_handler = label_for_cb.clone();
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |_hr, suspended| {
+            if suspended {
+                if let Some(state) = app_for_cb.try_state::<AppState>() {
+                    state
+                        .suspended_tabs
+                        .lock()
+                        .unwrap()
+                        .insert(label_for_handler.clone());
+                }
+                flog!("[fnos] 标签已休眠：{label_for_handler}");
+                // 标题栏要把这个标签标成「已休眠」；命令返回时回调还没到，必须在这里补推。
+                push_tabs(&app_for_cb);
+            } else {
+                flog!("[fnos] 标签休眠被 WebView2 拒绝（可能有音频/下载）：{label_for_handler}");
+            }
+            Ok(())
+        }));
+        if let Err(e) = unsafe { webview3.TrySuspend(&handler) } {
+            flog!("[fnos] 标签休眠调用失败（{label_for_cb}）：{e}");
+        }
+    });
+    attached.map_err(|e| format!("标签休眠失败：{e}"))
+}
+
+#[cfg(not(windows))]
+fn suspend_webview<R: Runtime>(_app: &AppHandle<R>, _label: &str) -> Result<(), String> {
+    Err("当前平台不支持标签休眠".into())
+}
+
+/// 激活标签前恢复被休眠的 Webview（失败只落日志，页面仍会显示最后内容）。
+#[cfg(windows)]
+fn resume_webview_if_suspended<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use windows::core::Interface;
+
+    let suspended = {
+        let state = app.state::<AppState>();
+        let mut set = state.suspended_tabs.lock().unwrap();
+        set.remove(label)
+    };
+    if !suspended {
+        return;
+    }
+    let Some(webview) = app.get_webview(label) else {
+        return;
+    };
+    let label_for_cb = label.to_string();
+    let attached = webview.with_webview(move |platform| {
+        let controller = platform.controller();
+        let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+            return;
+        };
+        let Ok(webview3) = core.cast::<ICoreWebView2_3>() else {
+            return;
+        };
+        if let Err(e) = unsafe { webview3.Resume() } {
+            flog!("[fnos] 标签唤醒失败（{label_for_cb}）：{e}");
+        } else {
+            flog!("[fnos] 标签已唤醒：{label_for_cb}");
+        }
+    });
+    if let Err(e) = attached {
+        flog!("[fnos] 标签唤醒失败（{label}）：{e}");
+    }
+}
+
+#[cfg(not(windows))]
+fn resume_webview_if_suspended<R: Runtime>(_app: &AppHandle<R>, _label: &str) {}
+
+// ---------- 标签右键菜单（原生菜单，只授 titlebar） ----------
+//
+// 为什么不用 titlebar Webview 里的 HTML 菜单：titlebar 只有 TAB_STRIP_H（32px）高，
+// 任何 `position:fixed` 下拉菜单都会被 WebView2 的子窗口边界裁掉——实测菜单能生成、
+// 但用户一个像素都看不见。原生菜单画在窗口之外，不受子 Webview 裁剪，且键盘/主题
+// 行为与系统一致。菜单动作仍由下面这组函数执行，没有扩大授权面。
+
+const TAB_MENU_PREFIX: &str = "tabmenu:";
+
+/// 某个右键目标的菜单项可用状态（纯函数，便于单测）。
+#[derive(Debug, PartialEq, Eq)]
+struct TabMenuFlags {
+    reopen: bool,
+    reload: bool,
+    copy: bool,
+    suspend: bool,
+    close: bool,
+    close_others: bool,
+}
+
+fn tab_menu_flags(
+    has_label: bool,
+    closable: bool,
+    active: bool,
+    has_url: bool,
+    has_closed: bool,
+) -> TabMenuFlags {
+    TabMenuFlags {
+        reopen: has_closed,
+        reload: has_label,
+        copy: has_label && has_url,
+        // 当前正在显示的标签不能休眠（先切走）；main 永不参与。
+        suspend: has_label && closable && !active,
+        close: has_label && closable,
+        close_others: has_label,
+    }
+}
+
+/// 菜单项 id →（动作, 标签 label）。动作/标签都由宿主生成，页面无法构造。
+fn parse_tab_menu_id(id: &str) -> Option<(&str, &str)> {
+    let rest = id.strip_prefix(TAB_MENU_PREFIX)?;
+    let (action, label) = rest.split_once(':')?;
+    if action.is_empty() {
+        return None;
+    }
+    Some((action, label))
+}
+
+fn friendly_tab_error(error: &str) -> String {
+    if error.contains("标签页已达上限") {
+        format!("标签页已达上限（最多 {MAX_OPEN_TABS} 个），请先关闭一些标签页")
+    } else if error.contains("没有可恢复") {
+        "没有可恢复的标签页".to_string()
+    } else if error.contains("不可关闭") {
+        "桌面标签不可关闭".to_string()
+    } else if error.contains("标签页不存在") {
+        "标签页已关闭".to_string()
+    } else if error.contains("不可休眠") {
+        "这个标签不能休眠".to_string()
+    } else {
+        error.to_string()
+    }
+}
+
+/// 在标题栏那条 32px 里显示一条短提示（错误/成功共用；JS 侧负责自动消失）。
+fn notify_titlebar<R: Runtime>(app: &AppHandle<R>, message: &str, tone: &str) {
+    let Some(titlebar) = app.get_webview(TITLEBAR_WEBVIEW) else {
+        return;
+    };
+    let (Ok(text), Ok(kind)) = (
+        serde_json::to_string(message),
+        serde_json::to_string(tone),
+    ) else {
+        return;
+    };
+    let _ = titlebar.eval(format!(
+        "window.__FNOS_TOAST__ && window.__FNOS_TOAST__({text}, {kind});"
+    ));
+}
+
+/// 标签右键菜单：`label` 为空 = 右键在标签条空白处（只保留「重新打开关闭的标签页」）。
+///
+/// 由 titlebar 在 contextmenu 时调用，坐标是 titlebar 视口内的 CSS 像素
+/// （titlebar 的左上角就是主窗口客户区左上角，见 [`build_main_window_with`]）。
+#[tauri::command]
+pub fn open_tab_menu<R: Runtime>(
+    app: AppHandle<R>,
+    label: Option<String>,
+    x: f64,
+    y: f64,
+) -> Result<(), String> {
+    use tauri::menu::{ContextMenu, MenuBuilder, MenuItemBuilder};
+
+    let label = label.unwrap_or_default();
+    let has_label = !label.is_empty();
+    let (registered, active) = {
+        let state = app.state::<AppState>();
+        let tabs = state.tabs.lock().unwrap();
+        (tabs.order.iter().any(|l| l == &label), tabs.active == label)
+    };
+    if has_label && !registered {
+        return Err(format!("标签页不存在：{label}"));
+    }
+    let has_url = has_label
+        && app
+            .get_webview(&label)
+            .and_then(|wv| wv.url().ok())
+            .is_some();
+    let has_closed = !app.state::<AppState>().closed_tabs.lock().unwrap().is_empty();
+    let flags = tab_menu_flags(has_label, label != MAIN_WINDOW, active, has_url, has_closed);
+    let menu_item = |action: &str, text: &str, enabled: bool| {
+        MenuItemBuilder::with_id(format!("{TAB_MENU_PREFIX}{action}:{label}"), text)
+            .enabled(enabled)
+            .build(&app)
+            .map_err(|e| format!("创建标签菜单失败：{e}"))
+    };
+    let reopen = menu_item("reopen", "重新打开关闭的标签页", flags.reopen)?;
+    let reload = menu_item("reload", "重新加载", flags.reload)?;
+    let copy = menu_item("copy", "复制地址", flags.copy)?;
+    let suspend = menu_item("suspend", "休眠标签（释放内存）", flags.suspend)?;
+    let close = menu_item("close", "关闭标签页", flags.close)?;
+    let close_others = menu_item("close-others", "关闭其他标签页", flags.close_others)?;
+    let menu = MenuBuilder::new(&app)
+        .item(&reopen)
+        .item(&reload)
+        .item(&copy)
+        .item(&suspend)
+        .separator()
+        .item(&close)
+        .item(&close_others)
+        .build()
+        .map_err(|e| format!("创建标签菜单失败：{e}"))?;
+    let window = app
+        .get_window(MAIN_WINDOW)
+        .ok_or_else(|| "主窗口未打开".to_string())?;
+    menu.popup_at(window, LogicalPosition::new(x.max(0.0), y.max(0.0)))
+        .map_err(|e| format!("打开标签菜单失败：{e}"))
+}
+
+/// 原生菜单选中回调（`main.rs` 的 `on_menu_event` 转发）。
+pub fn on_tab_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
+    let Some((action, label)) = parse_tab_menu_id(id) else {
+        return;
+    };
+    match action {
+        "reopen" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = reopen_closed_tab(&app).await {
+                    notify_titlebar(&app, &friendly_tab_error(&e), "error");
+                }
+            });
+        }
+        "reload" if !label.is_empty() => {
+            if let Err(e) = tab_reload(app.clone(), label.to_string()) {
+                notify_titlebar(app, &friendly_tab_error(&e), "error");
+            }
+        }
+        "copy" if !label.is_empty() => {
+            let url = app
+                .get_webview(label)
+                .and_then(|wv| wv.url().ok())
+                .map(|u| u.to_string());
+            match url {
+                Some(url) => match copy_text_to_clipboard(&url) {
+                    Ok(()) => notify_titlebar(app, "地址已复制", "ok"),
+                    Err(e) => notify_titlebar(app, &e, "error"),
+                },
+                None => notify_titlebar(app, "标签页已关闭", "error"),
+            }
+        }
+        "suspend" if !label.is_empty() => {
+            if let Err(e) = tab_suspend(app.clone(), label.to_string()) {
+                notify_titlebar(app, &friendly_tab_error(&e), "error");
+            }
+        }
+        "close" if !label.is_empty() => {
+            let app = app.clone();
+            let label = label.to_string();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = tab_close(app.clone(), label).await {
+                    notify_titlebar(&app, &friendly_tab_error(&e), "error");
+                }
+            });
+        }
+        "close-others" if !label.is_empty() => {
+            let app = app.clone();
+            let label = label.to_string();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = tab_close_others(app.clone(), label).await {
+                    notify_titlebar(&app, &friendly_tab_error(&e), "error");
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+/// 原生菜单的「复制地址」：写 Windows 剪贴板（CF_UNICODETEXT）。
+///
+/// 不用 `navigator.clipboard`：原生菜单事件没有 DOM 用户手势，WebView2 会以
+/// `NotAllowedError` 拒绝；Win32 剪贴板不依赖手势。打开失败时短暂重试（剪贴板可能
+/// 被输入法/其它程序占着）。
+#[cfg(windows)]
+fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            return Err("剪贴板被其他程序占用".to_string());
+        }
+        let _ = EmptyClipboard();
+        let handle = GlobalAlloc(GMEM_MOVEABLE, wide.len() * std::mem::size_of::<u16>());
+        if handle.is_null() {
+            CloseClipboard();
+            return Err("剪贴板内存分配失败".to_string());
+        }
+        let dst = GlobalLock(handle) as *mut u16;
+        if dst.is_null() {
+            GlobalFree(handle);
+            CloseClipboard();
+            return Err("剪贴板内存锁定失败".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(handle);
+        if SetClipboardData(CF_UNICODETEXT as u32, handle).is_null() {
+            GlobalFree(handle);
+            CloseClipboard();
+            return Err("写入剪贴板失败".to_string());
+        }
+        // 成功后所有权归系统，不能 GlobalFree。
+        CloseClipboard();
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn copy_text_to_clipboard(_text: &str) -> Result<(), String> {
+    Err("当前平台不支持复制到剪贴板".to_string())
+}
+
+/// 标签栏右键菜单的「休眠标签」命令（只授 titlebar）。
+#[tauri::command]
+pub fn tab_suspend<R: Runtime>(app: AppHandle<R>, label: String) -> Result<(), String> {
+    if label == MAIN_WINDOW || label == TITLEBAR_WEBVIEW {
+        return Err("主页 / 标题栏不可休眠".into());
+    }
+    let registered = app
+        .state::<AppState>()
+        .tabs
+        .lock()
+        .unwrap()
+        .order
+        .iter()
+        .any(|l| l == &label);
+    if !registered {
+        return Err(format!("标签页不存在：{label}"));
+    }
+    if app.state::<AppState>().tabs.lock().unwrap().active == label {
+        return Err("不能休眠当前正在显示的标签".into());
+    }
+    if app
+        .state::<AppState>()
+        .suspended_tabs
+        .lock()
+        .unwrap()
+        .contains(&label)
+    {
+        return Ok(()); // 已休眠：幂等
+    }
+    suspend_webview(&app, &label)
 }
 
 /// 标签页 Webview 的回调组（T14d）：主标签与所有 `tab-N` 共用同一套——
@@ -906,30 +1686,63 @@ fn tab_webview_builder<R: Runtime>(
     let app_for_new_window = app.clone();
     let label = label.to_string();
     let opener_label = label.clone();
+    let label_for_load = label.clone();
+    // 证书 / 代理参数走进程级 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`（见 main.rs）：
+    // WebView2 要求同一用户数据目录下的所有 Webview 环境选项一致，逐 Webview 传会导致
+    // `HRESULT(0x8007139F)` 启动失败（实测）。
     WebviewBuilder::new(&label, WebviewUrl::External(url))
         .on_document_title_changed(move |webview, title| {
             handle_title(&webview, &title, &app_for_title);
         })
-        .on_page_load(move |_webview, payload_event| {
-            if payload_event.event() != PageLoadEvent::Finished {
-                return;
-            }
-            match generation {
-                Some(g) => on_page_event(
+        .on_page_load(move |_webview, payload_event| match generation {
+            Some(g) => {
+                if payload_event.event() != PageLoadEvent::Finished {
+                    return;
+                }
+                on_page_event(
                     &app_for_load,
                     g,
                     payload_event.event(),
                     payload_event.url().as_str(),
-                ),
-                None => flog!(
-                    "[fnos] 标签页已加载: {}",
-                    report::log_safe(payload_event.url().as_str())
-                ),
+                )
+            }
+            None => {
+                // 普通标签：Started/Finished 都用来驱动标签条上的转圈指示。
+                // 失败时 WebView2 通常会加载自己的错误页，同样会走到 Finished。
+                let loading = payload_event.event() == PageLoadEvent::Started;
+                set_tab_loading(&app_for_load, &label_for_load, loading);
+                if !loading {
+                    flog!(
+                        "[fnos] 标签页已加载: {}",
+                        report::log_safe(payload_event.url().as_str())
+                    );
+                }
             }
         })
         .on_new_window(move |url, features| {
             new_window_verdict(&app_for_new_window, &opener_label, url, features)
         })
+}
+
+/// 更新某个标签的「加载中」状态并推给标题栏。
+///
+/// 标签尚未登记（建窗竞态 / 已关闭）时直接忽略；状态没变不推送。
+fn set_tab_loading<R: Runtime>(app: &AppHandle<R>, label: &str, loading: bool) {
+    let changed = {
+        let state = app.state::<AppState>();
+        let mut tabs = state.tabs.lock().unwrap();
+        if !tabs.order.iter().any(|l| l == label) {
+            return;
+        }
+        if loading {
+            tabs.loading.insert(label.to_string())
+        } else {
+            tabs.loading.remove(label)
+        }
+    };
+    if changed {
+        push_tabs(app);
+    }
 }
 
 /// 「同一页面」的登记键：scheme+host+port+path（**剥掉 query/fragment**）。
@@ -940,7 +1753,14 @@ fn page_key(url: &tauri::Url) -> String {
     let mut u = url.clone();
     u.set_query(None);
     u.set_fragment(None);
-    u.to_string()
+    let mut key = u.to_string();
+    // 末尾斜杠不算不同页面（`/app` 与 `/app/` 常是同一入口的重定向结果）。
+    // 用字符串收尾而不是 `set_path`：后者会重新做百分号编码，已编码的路径会被改坏。
+    let scheme_end = key.find("://").map(|i| i + 3).unwrap_or(0);
+    while key.len() > scheme_end + 1 && key.ends_with('/') {
+        key.pop();
+    }
+    key
 }
 
 /// 新窗口请求的裁定（`window.open` / `target=_blank`）：**普通应用启动 → 标签页**，
@@ -1003,6 +1823,17 @@ fn new_window_verdict<R: Runtime>(
         features.position()
     );
     if popup {
+        let open_popups = app
+            .webview_windows()
+            .keys()
+            .filter(|label| label.starts_with("popup-"))
+            .count();
+        if open_popups >= MAX_OPEN_POPUPS {
+            flog!(
+                "[fnos] 原生弹窗已达上限（{MAX_OPEN_POPUPS}），拒绝新开：{url}"
+            );
+            return tauri::webview::NewWindowResponse::Deny;
+        }
         if popup_rate_limited(app) {
             flog!(
                 "[fnos] 弹窗请求过于频繁（{POPUP_RATE_MAX} 次 / {POPUP_RATE_WINDOW_MS}ms），已拒绝：{url}"
@@ -1216,6 +2047,18 @@ fn create_popup_window<R: Runtime>(
             let _ = window.set_title(&title);
         }
     });
+    // 弹窗里的再次 `window.open`（多级 OAuth / `target=_blank` 帮助页）：不挂这条回调时
+    // wry 在 `new_window_handler` 为 None 时直接 `SetHandled(true)`——请求被静默吞掉，
+    // 用户点了没反应、日志里也没有任何一行。这里复用同一套裁定（弹窗 / 标签页）。
+    {
+        let app_for_new_window = app.clone();
+        let opener_for_new_window = label.clone();
+        builder = builder.on_new_window(move |url, features| {
+            new_window_verdict(&app_for_new_window, &opener_for_new_window, url, features)
+        });
+    }
+    // 证书 / 代理参数走进程级 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`（见 main.rs），
+    // 这里不再逐 Webview 传——同一用户数据目录下环境选项必须一致。
     if !has_position {
         builder = builder.center();
     }
@@ -1256,7 +2099,10 @@ fn create_popup_window<R: Runtime>(
             }
         }
     }
-    builder.build()
+    let window = builder.build()?;
+    // 弹窗同样挂崩溃恢复（登录授权窗崩溃后能自己回来）。
+    install_process_failed_guard(app, &label);
+    Ok(window)
 }
 
 /// 同一个 fnOS origin 下，只有桌面根页面和登录/授权页需要完整 mods 载荷；应用标签
@@ -1396,7 +2242,21 @@ pub async fn open_app_tab<R: Runtime>(app: &AppHandle<R>, url: tauri::Url) -> Re
     if !script.is_empty() {
         builder = builder.initialization_script(script);
     }
-    let (lw, lh) = logical_inner_size(&window).map_err(|e| e.to_string())?;
+    // 最小化时 Windows 对 `inner_size` 报 0×0：直接减标题栏高度会得到负值，`add_child`
+    // 要么失败、要么建出一个 0 高的 Webview（表现就是「页面里调 window.open 没反应」）。
+    // 这时回退到配置里的普通态几何；窗口还原后 `relayout_main_window` 会立刻修正。
+    let (lw, lh) = logical_inner_size(&window)
+        .map(|(w, h)| {
+            if w > 0.0 && h > TAB_STRIP_H {
+                (w, h - TAB_STRIP_H)
+            } else {
+                (
+                    cfg.shell.window.w.max(1.0),
+                    (cfg.shell.window.h - TAB_STRIP_H).max(1.0),
+                )
+            }
+        })
+        .unwrap_or((cfg.shell.window.w.max(1.0), (cfg.shell.window.h - TAB_STRIP_H).max(1.0)));
     // Windows 上 add_child 只能在异步上下文里调（同步命令 / 事件回调里会死锁）——
     // 本函数是 `async fn`，调用方（`new_window_verdict` 的转交任务 / `tab_new` 命令）
     // 都在异步运行时里。
@@ -1404,9 +2264,10 @@ pub async fn open_app_tab<R: Runtime>(app: &AppHandle<R>, url: tauri::Url) -> Re
         .add_child(
             builder,
             LogicalPosition::new(0.0, TAB_STRIP_H),
-            LogicalSize::new(lw, lh - TAB_STRIP_H),
+            LogicalSize::new(lw, lh),
         )
         .map_err(|e| format!("创建标签页失败：{e}"))?;
+    install_process_failed_guard(app, &label);
     // P1-7：标签的**初始标题**先取主机名（此后由 `document.title` 接管，见 `handle_title`）。
     // 旧实现什么都不写，于是新标签从创建到页面加载完成的那一两秒里显示的是内部 label
     // （「tab-3」），既不像浏览器也不好认。
@@ -1430,6 +2291,8 @@ pub async fn open_app_tab<R: Runtime>(app: &AppHandle<R>, url: tauri::Url) -> Re
             .insert(page_key(&url), label.clone());
     }
     activate_tab(app, &label);
+    // 开/关标签时顺手写一次会话（进程被强杀也能恢复到最近一次标签变化）。
+    save_tab_session(app);
     Ok(label)
 }
 
@@ -1460,14 +2323,47 @@ fn tab_initial_title(url: &tauri::Url) -> String {
 }
 
 /// 激活一个标签页：显示它、隐藏其余标签页、更新窗口标题并把标签条状态推给 titlebar。
+///
+/// **目标 Webview 可能已经不在了**：`window.open` 复用闸门命中旧标签、用户点标签条切换的
+/// 同时那个标签被关闭（`tab_close` / 页面 `window.close()`），两个异步路径会交错。旧实现
+/// 无条件把 `active` 指向它、再把其余 Webview 全部 `hide()`——目标 show 不出来，内容区
+/// 直接空白。这里先验活：不存在就把死标签从状态里摘掉，回退到第一个还活着的标签。
 fn activate_tab<R: Runtime>(app: &AppHandle<R>, label: &str) {
-    let state = app.state::<AppState>();
-    let mut tabs = state.tabs.lock().unwrap();
-    if !tabs.order.iter().any(|l| l == label) {
-        tabs.order.push(label.to_string());
+    let target = if app.get_webview(label).is_some() {
+        label.to_string()
+    } else {
+        let state = app.state::<AppState>();
+        let mut tabs = state.tabs.lock().unwrap();
+        let was_registered = tabs.order.iter().any(|l| l == label);
+        tabs.order.retain(|l| l != label);
+        tabs.titles.remove(label);
+        tabs.loading.remove(label);
+        state.suspended_tabs.lock().unwrap().remove(label);
+        // 复用登记表里「页面 → 这个死标签」的条目也一并清掉。
+        state.open_tabs.lock().unwrap().retain(|_, v| v != label);
+        let fallback = tabs.order.first().cloned();
+        drop(tabs);
+        if was_registered {
+            flog!(
+                "[fnos] 要激活的标签已不存在（{label}），回退到 {}",
+                fallback.as_deref().unwrap_or("（无可用标签）")
+            );
+        }
+        match fallback {
+            Some(l) if app.get_webview(&l).is_some() => l,
+            _ => return,
+        }
+    };
+    // 被手动休眠的后台标签：切回来之前先 Resume（隐藏状态下也能恢复）。
+    resume_webview_if_suspended(app, &target);
+    {
+        let state = app.state::<AppState>();
+        let mut tabs = state.tabs.lock().unwrap();
+        if !tabs.order.iter().any(|l| l == &target) {
+            tabs.order.push(target.clone());
+        }
+        tabs.active = target.clone();
     }
-    tabs.active = label.to_string();
-    drop(tabs);
     let window = match app.get_window(MAIN_WINDOW) {
         Some(w) => w,
         None => return,
@@ -1477,7 +2373,7 @@ fn activate_tab<R: Runtime>(app: &AppHandle<R>, label: &str) {
         if wv_label == TITLEBAR_WEBVIEW {
             continue;
         }
-        if wv_label == label {
+        if wv_label == target {
             let _ = wv.show();
             let _ = wv.set_focus(); // 切换后键盘/滚动焦点跟到新标签
         } else {
@@ -1490,14 +2386,14 @@ fn activate_tab<R: Runtime>(app: &AppHandle<R>, label: &str) {
         .lock()
         .unwrap()
         .titles
-        .get(label)
+        .get(&target)
         .cloned();
     if let Some(t) = title {
         let _ = window.set_title(&t);
     }
     push_tabs(app);
     // 隐藏期间窗口可能改过尺寸；切过来时补一次 bounds（resize 只重排激活标签）。
-    set_active_content_bounds(&window, label);
+    set_active_content_bounds(&window, &target);
 }
 
 /// 把标签条状态推给 titlebar Webview（`__FNOS_TABS_SET__`；标签的增删 / 切换 / 改名都会调）。
@@ -1505,20 +2401,41 @@ fn push_tabs<R: Runtime>(app: &AppHandle<R>) {
     let Some(titlebar) = app.get_webview(TITLEBAR_WEBVIEW) else {
         return;
     };
-    let state = app.state::<AppState>();
-    let tabs = state.tabs.lock().unwrap();
+    // 锁内只取快照；URL 要调 Webview API，放到锁外（避免持锁等待主线程）。
+    // 锁顺序固定为 tabs → suspended（关闭路径也是这个顺序），不要反过来。
+    let (order, titles, active, loading, suspended, at_limit) = {
+        let state = app.state::<AppState>();
+        let tabs = state.tabs.lock().unwrap();
+        let suspended = state.suspended_tabs.lock().unwrap();
+        (
+            tabs.order.clone(),
+            tabs.titles.clone(),
+            tabs.active.clone(),
+            tabs.loading.clone(),
+            suspended.clone(),
+            tabs.order.len() >= MAX_OPEN_TABS,
+        )
+    };
     let payload = serde_json::json!({
-        "tabs": tabs.order.iter().map(|label| {
+        "atLimit": at_limit,
+        "tabs": order.iter().map(|label| {
+            // 右键菜单的「复制地址」用；取不到（窗口正在销毁）就给 null。
+            let url = app
+                .get_webview(label)
+                .and_then(|wv| wv.url().ok())
+                .map(|u| u.to_string());
             serde_json::json!({
                 "id": label,
-                "title": tabs.titles.get(label).cloned().unwrap_or_else(|| label.clone()),
-                "active": *label == tabs.active,
+                "title": titles.get(label).cloned().unwrap_or_else(|| label.clone()),
+                "active": *label == active,
                 // `main` 是 fnOS 主页标签，不可关闭（关了它就没有「回桌面」的地方了）
                 "canClose": label != MAIN_WINDOW,
+                "url": url,
+                "loading": loading.contains(label),
+                "suspended": suspended.contains(label),
             })
         }).collect::<Vec<_>>(),
     });
-    drop(tabs);
     match serde_json::to_string(&payload) {
         Ok(json) => {
             let _ = titlebar.eval(format!(
@@ -1583,45 +2500,387 @@ pub async fn tab_switch<R: Runtime>(app: AppHandle<R>, label: String) -> Result<
     Ok(())
 }
 
-/// 关闭指定标签页（`main` 不可关）。关掉的是当前标签时，优先激活它左边的邻居。
-#[tauri::command]
-pub async fn tab_close<R: Runtime>(app: AppHandle<R>, label: String) -> Result<(), String> {
+/// 最近关闭标签的历史上限（Ctrl+Shift+T 最多恢复这么多）。
+const MAX_CLOSED_TABS: usize = 10;
+
+/// 会话恢复：最多保存/恢复的外部标签数、单条 URL 长度上限。
+const MAX_SESSION_TABS: usize = 10;
+const MAX_SESSION_URL_LEN: usize = 4096;
+
+#[derive(Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SessionFile {
+    urls: Vec<String>,
+    /// 退出时的激活标签 URL；`active_is_main` 为真时表示当时停在桌面标签。
+    active: Option<String>,
+    #[serde(default)]
+    active_is_main: bool,
+    /// 最近关闭的标签（Ctrl+Shift+T 跨重启也能恢复）。
+    closed: Vec<ClosedTab>,
+}
+
+fn session_path() -> std::path::PathBuf {
+    paths::config_dir().join("session.json")
+}
+
+/// 过滤会话里的地址：只保留无 userinfo 的 http(s)、去重（按完整 URL，保留 hash/query）、限量。
+/// 纯函数，测试不需要真实配置目录。
+fn sanitize_session_urls(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw_url in raw {
+        if out.len() >= MAX_SESSION_TABS {
+            break;
+        }
+        if raw_url.len() > MAX_SESSION_URL_LEN {
+            continue;
+        }
+        let Ok(url) = tauri::Url::parse(&raw_url) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            continue;
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            continue; // 不把凭据写进会话文件
+        }
+        let text = url.to_string();
+        if seen.insert(text.clone()) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+/// 关闭历史同样只留合法 http(s)、无凭据、标题截断；最多 10 条。
+fn sanitize_closed_tabs(raw: Vec<ClosedTab>) -> Vec<ClosedTab> {
+    let mut out = Vec::new();
+    for tab in raw {
+        if out.len() >= MAX_CLOSED_TABS {
+            break;
+        }
+        let Ok(url) = tauri::Url::parse(tab.url.trim()) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            continue;
+        }
+        let title = tab.title.trim().chars().take(200).collect::<String>();
+        out.push(ClosedTab {
+            url: url.to_string(),
+            title,
+        });
+    }
+    out
+}
+
+fn read_session_file(path: &std::path::Path) -> SessionFile {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return SessionFile::default();
+    };
+    let Ok(file) = serde_json::from_str::<SessionFile>(&raw) else {
+        return SessionFile::default();
+    };
+    let active = file
+        .active
+        .and_then(|a| sanitize_session_urls(std::iter::once(a)).pop());
+    SessionFile {
+        urls: sanitize_session_urls(file.urls),
+        active,
+        active_is_main: file.active_is_main,
+        closed: sanitize_closed_tabs(file.closed),
+    }
+}
+
+/// 把当前打开的外部标签地址写进 `session.json`（仅在 `shell.restoreTabs` 打开时）。
+///
+/// 退出时调用一次可以拿到**导航后**的地址；开/关标签时也调用，进程被强杀时最多丢最后
+/// 一次导航。写入用唯一临时名 + 进程内锁，避免并发写互相截断。
+pub fn save_tab_session<R: Runtime>(app: &AppHandle<R>) {
+    let restore_tabs = {
+        let state = app.state::<AppState>();
+        let enabled = state.config.lock().unwrap().shell.restore_tabs;
+        enabled
+    };
+    if !restore_tabs {
+        return;
+    }
+    if app.get_window(MAIN_WINDOW).is_none() {
+        return;
+    }
+    let (labels, active_label) = {
+        let state = app.state::<AppState>();
+        let tabs = state.tabs.lock().unwrap();
+        (tabs.order.clone(), tabs.active.clone())
+    };
+    let mut urls = Vec::new();
+    for label in labels {
+        if label == MAIN_WINDOW {
+            continue;
+        }
+        if let Some(wv) = app.get_webview(&label) {
+            if let Ok(url) = wv.url() {
+                urls.push(url.to_string());
+            }
+        }
+    }
+    let active_is_main = active_label == MAIN_WINDOW;
+    let active = if active_is_main {
+        None
+    } else {
+        app.get_webview(&active_label)
+            .and_then(|wv| wv.url().ok())
+            .map(|u| u.to_string())
+            .and_then(|u| sanitize_session_urls(std::iter::once(u)).pop())
+    };
+    let closed = {
+        let state = app.state::<AppState>();
+        let history = state.closed_tabs.lock().unwrap().clone();
+        sanitize_closed_tabs(history)
+    };
+    let urls = sanitize_session_urls(urls);
+    let path = session_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(text) = serde_json::to_string_pretty(&SessionFile {
+        urls,
+        active,
+        active_is_main,
+        closed,
+    }) else {
+        return;
+    };
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
+    if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// 启动时恢复上次会话（仅在 `shell.restoreTabs` 打开时）。主窗口已经建好后调用，
+/// 逐个开成标签页；失败就停在第一个失败处（通常是标签上限）。
+pub fn restore_tab_session<R: Runtime>(app: &AppHandle<R>) {
+    let restore_tabs = {
+        let state = app.state::<AppState>();
+        let enabled = state.config.lock().unwrap().shell.restore_tabs;
+        enabled
+    };
+    if !restore_tabs {
+        return;
+    }
+    let session = read_session_file(&session_path());
+    // 关闭历史即使没有待恢复的标签也要装回去（Ctrl+Shift+T 跨重启可用）。
+    {
+        let state = app.state::<AppState>();
+        *state.closed_tabs.lock().unwrap() = session.closed;
+    }
+    if session.urls.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    let active = session.active;
+    let active_is_main = session.active_is_main;
+    let urls = session.urls;
+    tauri::async_runtime::spawn(async move {
+        let mut opened: Vec<(String, String)> = Vec::new();
+        for raw in urls {
+            let Ok(url) = tauri::Url::parse(&raw) else {
+                continue;
+            };
+            match open_app_tab(&app, url).await {
+                Ok(label) => opened.push((raw, label)),
+                Err(e) => {
+                    flog!("[fnos] 恢复标签页失败（{raw}）：{e}");
+                    break;
+                }
+            }
+        }
+        // 恢复退出时的激活标签；找不到就保持最后打开的标签（或桌面）。
+        if active_is_main {
+            activate_tab(&app, MAIN_WINDOW);
+        } else if let Some(active_url) = active {
+            if let Some((_, label)) = opened.iter().find(|(url, _)| url == &active_url) {
+                activate_tab(&app, label);
+            }
+        }
+        save_tab_session(&app);
+    });
+}
+
+fn record_closed_tab<R: Runtime>(app: &AppHandle<R>, closed: ClosedTab) {
+    let state = app.state::<AppState>();
+    let mut history = state.closed_tabs.lock().unwrap();
+    if history.len() >= MAX_CLOSED_TABS {
+        history.remove(0);
+    }
+    history.push(closed);
+}
+
+/// 关闭标签的内部实现。`record` = 是否进入 Ctrl+Shift+T 的恢复历史
+/// （「关闭其他标签」不应把一堆标签塞进恢复栈）。
+fn close_tab_inner<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    record: bool,
+) -> Result<(), String> {
     if label == MAIN_WINDOW {
         return Err("fnOS 主页标签不可关闭".to_string());
     }
-    let (activate, webview) = {
+    let (activate, title) = {
         let state = app.state::<AppState>();
         let mut tabs = state.tabs.lock().unwrap();
-        let Some(pos) = tabs.order.iter().position(|l| *l == label) else {
+        let Some(pos) = tabs.order.iter().position(|l| l == label) else {
             return Err(format!("标签页不存在：{label}"));
         };
+        let title = tabs.titles.get(label).cloned().unwrap_or_default();
         tabs.order.remove(pos);
-        tabs.titles.remove(&label);
+        tabs.titles.remove(label);
+        tabs.loading.remove(label);
+        // 关闭的标签不应留在休眠集合里（label 永不复用，但集合会随开关累积）。
+        state.suspended_tabs.lock().unwrap().remove(label);
         // T14e：同时清掉复用登记表里 value == 该标签的条目
         //（命中的失效条目在 verdict 里也会自愈清理，这里显式清避免残留）
         state
             .open_tabs
             .lock()
             .unwrap()
-            .retain(|_, l| l != &label);
+            .retain(|_, l| l != label);
         let activate = if tabs.active == label {
             // 优先左邻（浏览器语义），越界回第一个
             Some(tabs.order[pos.saturating_sub(1)].clone())
         } else {
             None
         };
-        let webview = app.get_webview(&label);
-        (activate, webview)
+        (activate, title)
     };
+    let webview = app.get_webview(label);
+    if record {
+        if let Some(closed) = webview.as_ref().and_then(|wv| {
+            wv.url().ok().and_then(|url| {
+                matches!(url.scheme(), "http" | "https").then(|| ClosedTab {
+                    url: url.to_string(),
+                    title: title.clone(),
+                })
+            })
+        }) {
+            record_closed_tab(app, closed);
+        }
+    }
     if let Some(wv) = webview {
         let _ = wv.close(); // 从窗口移除这个 Webview（资源由 tauri 回收）
     }
     if let Some(next) = activate {
-        activate_tab(&app, &next);
+        activate_tab(app, &next);
     } else {
-        push_tabs(&app);
+        push_tabs(app);
     }
+    save_tab_session(app);
     Ok(())
+}
+
+/// 关闭指定标签页（`main` 不可关）。关掉的是当前标签时，优先激活它左边的邻居。
+#[tauri::command]
+pub async fn tab_close<R: Runtime>(app: AppHandle<R>, label: String) -> Result<(), String> {
+    close_tab_inner(&app, &label, true)
+}
+
+/// 恢复最近关闭的标签页（Ctrl+Shift+T）。失败时把记录放回历史，下一次还能再试。
+pub async fn reopen_closed_tab<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let entry = {
+        let state = app.state::<AppState>();
+        let popped = state.closed_tabs.lock().unwrap().pop();
+        popped
+    }
+    .ok_or_else(|| "没有可恢复的标签页".to_string())?;
+    let url = tauri::Url::parse(&entry.url)
+        .map_err(|e| format!("关闭记录里的地址不可用：{e}"))?;
+    match open_app_tab(app, url).await {
+        Ok(label) => {
+            if !entry.title.is_empty() {
+                let state = app.state::<AppState>();
+                state
+                    .tabs
+                    .lock()
+                    .unwrap()
+                    .titles
+                    .insert(label.clone(), entry.title);
+                push_tabs(app);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            // 打不开（标签上限 / 窗口正在重建）→ 放回历史，别让一次失败吞掉记录。
+            record_closed_tab(app, entry);
+            Err(e)
+        }
+    }
+}
+
+/// 恢复最近关闭的标签页（标签栏快捷键 / 右键菜单）。
+#[tauri::command]
+pub async fn tab_reopen<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    reopen_closed_tab(&app).await
+}
+
+/// 关闭除 `label` 与桌面标签以外的所有标签（标签右键菜单）。
+#[tauri::command]
+pub async fn tab_close_others<R: Runtime>(
+    app: AppHandle<R>,
+    label: String,
+) -> Result<(), String> {
+    let to_close: Vec<String> = {
+        let state = app.state::<AppState>();
+        let tabs = state.tabs.lock().unwrap();
+        if !tabs.order.iter().any(|l| l == &label) {
+            return Err(format!("标签页不存在：{label}"));
+        }
+        tabs.order
+            .iter()
+            .filter(|l| *l != MAIN_WINDOW && *l != &label)
+            .cloned()
+            .collect()
+    };
+    for l in to_close {
+        // 这里失败只可能是一个并发关闭的标签——继续处理其余标签即可。
+        let _ = close_tab_inner(&app, &l, false);
+    }
+    activate_tab(&app, &label);
+    Ok(())
+}
+
+/// 重载指定标签页（标签右键菜单）。只认主窗口里已注册的内容 Webview。
+#[tauri::command]
+pub fn tab_reload<R: Runtime>(app: AppHandle<R>, label: String) -> Result<(), String> {
+    if label == TITLEBAR_WEBVIEW {
+        return Err("标签栏本身不可重载".to_string());
+    }
+    let registered = app
+        .state::<AppState>()
+        .tabs
+        .lock()
+        .unwrap()
+        .order
+        .iter()
+        .any(|l| l == &label);
+    if !registered {
+        return Err(format!("标签页不存在：{label}"));
+    }
+    let wv = app
+        .get_webview(&label)
+        .ok_or_else(|| format!("标签页不存在：{label}"))?;
+    wv.eval("location.reload();")
+        .map_err(|e| format!("重载标签页失败：{e}"))
 }
 
 /// 全屏开关（titlebar 的全屏按钮专用；ESC 走 [`exit_fullscreen_if_needed`]）。
@@ -2061,7 +3320,8 @@ fn build_error_window<R: Runtime>(
         .inner_size(cfg.shell.window.w, cfg.shell.window.h)
         .decorations(false)
         // 与 build_main_window_with 同理（修复轮 7）：背景钉标题栏色，webview 缝不显白线
-        .background_color(tauri::window::Color(0x1b, 0x1c, 0x1e, 0xff));
+        .background_color(tauri::window::Color(0x1b, 0x1c, 0x1e, 0xff))
+        .always_on_top(cfg.shell.always_on_top);
     // 与 [`build_main_window_with`] 同理（T14c 修复轮 20）：位置建窗时就带上，
     // 不让错误页窗口也「先在左上角落脚、再跳走」。
     match (cfg.shell.window.x, cfg.shell.window.y) {
@@ -2074,11 +3334,14 @@ fn build_error_window<R: Runtime>(
         builder = builder.visible(false);
     }
     let window = builder.build()?;
+    // 与 build_main_window_with 同理：位置越界时回正到主屏（错误页窗口也不该「看不见」）
+    ensure_window_on_screen(&window);
     // 与 build_main_window_with 同理：标签状态与复用登记表一起复位（错误页只有一个 main 标签）
     {
         let state = app.state::<AppState>();
         *state.tabs.lock().unwrap() = TabState::with_main();
         state.open_tabs.lock().unwrap().clear();
+        state.suspended_tabs.lock().unwrap().clear();
         state.last_maximized.store(0, Ordering::SeqCst);
     }
     let (lw, lh) = logical_inner_size(&window)?;
@@ -2177,6 +3440,7 @@ fn is_control_title(title: &str) -> bool {
         || title.starts_with(report::CHUNK_TITLE_PREFIX)
         || title.starts_with(report::REPORT_TITLE_PREFIX)
         || title.starts_with(KEY_TITLE_PREFIX)
+        || title == RETRY_TITLE
 }
 
 /// 主窗口 `document.title` 变化：两条控制前缀走这里，其余照旧镜像到窗口标题。
@@ -2196,6 +3460,27 @@ pub fn handle_title<R: Runtime>(webview: &Webview<R>, title: &str, app: &AppHand
     // 全部是围绕「fnOS 主页这一次加载」设计的。`titlebar` 是本地资产页、`tab-*` 是外部
     // 应用页，两者都没有资格替主标签回话。
     let is_main = webview.label() == MAIN_WINDOW;
+    if title == RETRY_TITLE {
+        // 只有「主标签 + 当前显示的是内置错误页」才接受：错误页是一份本地资产，
+        // 它没有任何 IPC 权限，只能用这条标题通道请求宿主重建。
+        let error_page = is_main
+            && app
+                .state::<AppState>()
+                .load
+                .lock()
+                .unwrap()
+                .error_page;
+        if error_page {
+            flog!("[fnos] 错误页请求立即重试");
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = recreate_main_window(&app, None) {
+                    flog!("[fnos] 错误页立即重试失败: {e}");
+                }
+            });
+        }
+        return;
+    }
     if let Some(payload) = title.strip_prefix(PROBE_TITLE_PREFIX) {
         // 探针标题是「页面 → 宿主」的回传通道，不是给用户看的标题：不镜像、只处理。
         if is_main && is_control_origin_trusted(app, webview) {
@@ -2267,9 +3552,97 @@ pub fn handle_title<R: Runtime>(webview: &Webview<R>, title: &str, app: &AppHand
         {
             flog!("[fnos] 主窗口标题: {}", report::log_safe(title));
         }
-        let _ = webview.window().set_title(title);
     }
-    push_tabs(app);
+    // 窗口标题与标签条走合并推送：页面可以交替写两个标题把这里变成每事件一次的
+    // `SetWindowText` + 跨 Webview eval（详见 [`schedule_title_sync`]）。
+    schedule_title_sync(app);
+}
+
+/// 标签条 / 窗口标题的最小推送间隔（合并窗口）。页面高频改写标题时，最多每 120ms
+/// 做一次真实的 `SetWindowText` + 跨 Webview eval；窗口结束后补推最后一次。
+const TITLE_SYNC_MIN_MS: u64 = 120;
+
+/// 上报 / 分片日志限流窗口。页面停在受信 origin 上可以无限写 `FNOSREPORT:` / `FNOSCHUNK:`；
+/// 旧实现每条都 `flog!`（落盘 + flush），几秒钟就能把 4 MiB 日志刷掉一轮，把真正的
+/// 白屏/加载失败证据冲走。每窗口最多写一行，并带上「期间抑制 N 条」。
+const REPORT_LOG_WINDOW_MS: u64 = 2000;
+static REPORT_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static REPORT_LOG_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+
+/// 上报日志闸门：`Some(n)` = 允许写这一行（n = 被抑制的条数）；`None` = 这一条不写。
+fn report_log_gate() -> Option<u64> {
+    let now = now_unix_ms();
+    let last = REPORT_LOG_LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < REPORT_LOG_WINDOW_MS {
+        REPORT_LOG_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    REPORT_LOG_LAST_MS.store(now, Ordering::Relaxed);
+    Some(REPORT_LOG_SUPPRESSED.swap(0, Ordering::Relaxed))
+}
+
+/// 「此前抑制 N 条」的后缀（n = 0 时为空串）。
+fn suppressed_suffix(n: u64) -> String {
+    if n == 0 {
+        String::new()
+    } else {
+        format!("（此前 {REPORT_LOG_WINDOW_MS}ms 内抑制 {n} 条）")
+    }
+}
+
+/// 把**当前激活标签**的标题写到窗口标题栏（读 state，不信任触发事件的那次写入）。
+fn sync_active_window_title<R: Runtime>(app: &AppHandle<R>) {
+    let Some(window) = app.get_window(MAIN_WINDOW) else {
+        return;
+    };
+    // 锁内只取字符串，锁外再调窗口 API：`set_title` 会走主线程派发，持锁等待是
+    // 锁顺序风险（主线程的标题事件反过来要拿这把锁）。
+    let title = {
+        let state = app.state::<AppState>();
+        let tabs = state.tabs.lock().unwrap();
+        tabs.titles.get(&tabs.active).cloned()
+    };
+    if let Some(title) = title {
+        let _ = window.set_title(&title);
+    }
+}
+
+/// 合并推送标签条状态与窗口标题。
+///
+/// `document.title` 完全由页面控制：两个标题交替写就能让每次事件都 `push_tabs`
+/// （取锁、序列化、跨 Webview eval）并 `SetWindowText`。日志与快捷键都做了节流，
+/// 唯独最重的这条没有。这里用「同一时刻只有一个延迟任务」的闸门：
+/// - 闸门已被占用 → 直接返回（这次变化会被占用者醒来时读到的**当前**状态覆盖）；
+/// - 任务睡满 [`TITLE_SYNC_MIN_MS`] 后清闸门，按当前 state 推一次。
+///
+/// 因此最多约 8 次/秒，且**最后一次变化一定会被推出去**（不是简单丢弃）。
+fn schedule_title_sync<R: Runtime>(app: &AppHandle<R>) {
+    let state = app.state::<AppState>();
+    if state.title_sync_scheduled.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("fnos-title-sync".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(TITLE_SYNC_MIN_MS));
+            handle
+                .state::<AppState>()
+                .title_sync_scheduled
+                .store(false, Ordering::SeqCst);
+            // 醒来后读**当前**状态：窗口标题与标签条拿到的是合并后的最后一版。
+            sync_active_window_title(&handle);
+            push_tabs(&handle);
+        });
+    if let Err(e) = spawned {
+        app.state::<AppState>()
+            .title_sync_scheduled
+            .store(false, Ordering::SeqCst);
+        // 线程起不来就退回同步路径：标题可以晚，但不能不同步。
+        sync_active_window_title(app);
+        push_tabs(app);
+        flog!("[fnos] 标题同步线程启动失败，退回同步推送: {e}");
+    }
 }
 
 /// 处理一条标签页快捷键（P0-3）：`next` / `prev` / `close` / `new`，以及全屏退出
@@ -2294,7 +3667,7 @@ fn handle_tab_key<R: Runtime>(app: &AppHandle<R>, action: &str) {
         exit_fullscreen_if_needed(app);
         return;
     }
-    if !matches!(action, "next" | "prev" | "close" | "new") {
+    if !matches!(action, "next" | "prev" | "close" | "new" | "reopen") {
         return;
     }
     // 冷却：CAS 抢占本次「时间片」。取不到（别的线程刚抢过）或还没到点就丢弃。
@@ -2343,6 +3716,14 @@ fn handle_tab_key<R: Runtime>(app: &AppHandle<R>, action: &str) {
                 }
             });
         }
+        "reopen" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = reopen_closed_tab(&app).await {
+                    flog!("[fnos] 快捷键恢复标签失败：{e}");
+                }
+            });
+        }
         "next" | "prev" => {
             let target = {
                 let state = app.state::<AppState>();
@@ -2386,19 +3767,23 @@ fn on_page_report<R: Runtime>(window: &Webview<R>, payload: &str) {
     let value = match report::validate(payload) {
         Ok(v) => v,
         Err(reason) => {
-            flog!(
-                "[fnos] 页面上报被拒（{}；{} 字节）",
-                reason.as_str(),
-                payload.len()
-            );
-            // 截断假象：标题通道的实测上限是 4096 字节（见 report::TITLE_CHANNEL_MAX_BYTES），
-            // 超过它的上报到达宿主时已经被截断，只能表现为「不是合法 JSON」。把这一情形标出来，
-            // 否则后来的人会去追一个并不存在的语法 bug（T13b 的大载荷上报正是高风险场景）。
-            if reason == report::Reject::NotJson && report::truncation_suspected(payload.len()) {
+            if let Some(suppressed) = report_log_gate() {
                 flog!(
-                    "[fnos]   ↑ 长度已够到 document.title 的 {} 字节上限，疑似被通道截断（而不是 JSON 语法错）+ 见 FNOSCHUNK: 分片通道",
-                    report::TITLE_CHANNEL_MAX_BYTES
+                    "[fnos] 页面上报被拒（{}；{} 字节）{}",
+                    reason.as_str(),
+                    payload.len(),
+                    suppressed_suffix(suppressed)
                 );
+                // 截断假象：标题通道的实测上限是 4096 字节（见 report::TITLE_CHANNEL_MAX_BYTES），
+                // 超过它的上报到达宿主时已经被截断，只能表现为「不是合法 JSON」。把这一情形标出来，
+                // 否则后来的人会去追一个并不存在的语法 bug（T13b 的大载荷上报正是高风险场景）。
+                if reason == report::Reject::NotJson && report::truncation_suspected(payload.len())
+                {
+                    flog!(
+                        "[fnos]   ↑ 长度已够到 document.title 的 {} 字节上限，疑似被通道截断（而不是 JSON 语法错）+ 见 FNOSCHUNK: 分片通道",
+                        report::TITLE_CHANNEL_MAX_BYTES
+                    );
+                }
             }
             return;
         }
@@ -2441,10 +3826,14 @@ fn store_report<R: Runtime>(
 ) {
     let ty = value.get("type").and_then(Value::as_str).unwrap_or("");
     let dir = value.get("dir").and_then(Value::as_str);
-    flog!(
-        "{}",
-        report::accepted_log_line(ty, dir, origin.as_deref(), bytes)
-    );
+    if let Some(suppressed) = report_log_gate() {
+        let line = report::accepted_log_line(ty, dir, origin.as_deref(), bytes);
+        if suppressed == 0 {
+            flog!("{line}");
+        } else {
+            flog!("{line}{}", suppressed_suffix(suppressed));
+        }
+    }
     let state = window.state::<AppState>();
     let entry = report::ReportEntry { value, origin, url };
     let slot = if report::is_app_items_report(&entry.value) {
@@ -2484,28 +3873,45 @@ fn on_page_chunk<R: Runtime>(window: &Webview<R>, payload: &str) {
     match step {
         report::ChunkStep::Accepted { seq, total } => {
             // `seq` / `total` 都是宿主自己解析出来的数字（不是页面可控文本），可以作为日志字段
-            flog!("[fnos] 分片上报已接受：seq={seq} total={total}");
+            if let Some(suppressed) = report_log_gate() {
+                flog!(
+                    "[fnos] 分片上报已接受：seq={seq} total={total}{}",
+                    suppressed_suffix(suppressed)
+                );
+            }
         }
         report::ChunkStep::Rejected(reason) => {
-            flog!(
-                "[fnos] 分片上报被拒（{}；这一片 {} 字节）",
-                reason.as_str(),
-                payload.len()
-            );
+            if let Some(suppressed) = report_log_gate() {
+                flog!(
+                    "[fnos] 分片上报被拒（{}；这一片 {} 字节）{}",
+                    reason.as_str(),
+                    payload.len(),
+                    suppressed_suffix(suppressed)
+                );
+            }
         }
         report::ChunkStep::Complete(assembled) => {
             match report::validate(&assembled) {
                 Ok(value) => {
-                    flog!("[fnos] 分片上报已到齐（{} 字节）", assembled.len());
+                    if let Some(suppressed) = report_log_gate() {
+                        flog!(
+                            "[fnos] 分片上报已到齐（{} 字节）{}",
+                            assembled.len(),
+                            suppressed_suffix(suppressed)
+                        );
+                    }
                     store_report(window, value, origin, url, assembled.len());
                 }
                 Err(reason) => {
                     // 组装完成但内容不合法：同样只留固定短语（不打印正文）
-                    flog!(
-                        "[fnos] 分片上报组装后被拒（{}；{} 字节）",
-                        reason.as_str(),
-                        assembled.len()
-                    );
+                    if let Some(suppressed) = report_log_gate() {
+                        flog!(
+                            "[fnos] 分片上报组装后被拒（{}；{} 字节）{}",
+                            reason.as_str(),
+                            assembled.len(),
+                            suppressed_suffix(suppressed)
+                        );
+                    }
                 }
             }
         }
@@ -3037,6 +4443,27 @@ pub fn open_config_dir() -> Result<(), String> {
     Ok(())
 }
 
+/// 设置 → 高级「查看运行日志」：用 notepad 打开配置目录里的 `app.log`。
+///
+/// 和 [`open_compliance`] 同一种形态：**不接收路径**，文件位置由宿主解析（配置目录
+/// 可能被 `FNOS_DESKTOP_CONFIG_DIR` 覆盖，设置页不该知道这件事）。日志不存在时如实
+/// 报错——`FNOS_LOG=0` 关掉了落盘，或者本次运行还没写过任何一行。
+#[tauri::command]
+pub fn open_log() -> Result<(), String> {
+    let path = paths::config_dir().join(crate::logfile::LOG_FILE_NAME);
+    if !path.is_file() {
+        return Err(format!(
+            "日志文件还不存在：{}（本次运行还没写入日志，或 FNOS_LOG=0 关闭了落盘）",
+            path.display()
+        ));
+    }
+    std::process::Command::new("notepad.exe")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| format!("打开日志失败：{e}"))?;
+    Ok(())
+}
+
 /// 打开随包的合规件（「关于」页两个路径旁的「查看」按钮）。
 ///
 /// **不接收路径**：`kind` 只认 `license` / `notice` 两个值，实际文件由宿主按
@@ -3111,25 +4538,52 @@ fn open_in_browser(url: &str) -> Result<(), String> {
 
 #[tauri::command]
 pub fn reset_config<R: Runtime>(app: AppHandle<R>, scope: String) -> Result<ConfigView, String> {
-    let prev = current(&app);
-    let mut cfg = prev.clone();
-    match scope.as_str() {
-        "mods" => cfg.mods = Default::default(),
-        "shell" => {
-            let window = cfg.shell.window.clone();
-            cfg.shell = Default::default();
-            cfg.shell.window = window;
+    if app
+        .state::<AppState>()
+        .config_read_only
+        .load(Ordering::SeqCst)
+    {
+        return Err(CONFIG_READ_ONLY_MSG.into());
+    }
+    // 与 `set_config` / `save_window_geom` 同一个纪律：读-改-写-落盘全程持有配置锁。
+    // 旧实现在锁外 `current()` 克隆、再整份覆盖，会和并发的「关窗保存几何」/ 另一次
+    // `set_config` 互相丢更新（磁盘与内存分叉，重启后表现不一致）。
+    let (prev, cfg) = {
+        let state = app.state::<AppState>();
+        let mut guard = state.config.lock().unwrap();
+        let prev = guard.clone();
+        let mut cfg = prev.clone();
+        match scope.as_str() {
+            "mods" => cfg.mods = Default::default(),
+            "shell" => {
+                let window = cfg.shell.window.clone();
+                cfg.shell = Default::default();
+                cfg.shell.window = window;
+            }
+            _ => {
+                let window = cfg.shell.window.clone();
+                cfg = Config::default();
+                cfg.shell.window = window;
+            }
         }
-        _ => {
-            let window = cfg.shell.window.clone();
-            cfg = Config::default();
-            cfg.shell.window = window;
+        cfg.normalize();
+        cfg.save(&Config::config_path())
+            .map_err(|e| e.to_string())?;
+        *guard = cfg.clone();
+        (prev, cfg)
+    };
+    sync_autostart(&prev, &cfg);
+    if prev.shell.always_on_top != cfg.shell.always_on_top {
+        if let Some(w) = app.get_window(MAIN_WINDOW) {
+            let _ = w.set_always_on_top(cfg.shell.always_on_top);
         }
     }
-    cfg.normalize();
-    cfg.save(&Config::config_path())
-        .map_err(|e| e.to_string())?;
-    *app.state::<AppState>().config.lock().unwrap() = cfg.clone();
+    // 恢复默认可能清空 `loginWallpaperFileName`（或保留它，取决于 scope）：按最终配置
+    // 保留当前那张，其余本壳生成的旧图清掉。
+    cleanup_wallpapers(
+        &paths::config_dir(),
+        cfg.local.login_wallpaper_file_name.as_deref(),
+    );
     apply_to_page(&app, &cfg);
     // 与 `set_config` **同一个**判据（`payload_changed`）：reset 同样可能把
     // `injectEnabled` / `homeUrl` / 完美图标 / 登录壁纸拉回默认值，全部必须重建主窗口才算生效。
@@ -3143,6 +4597,7 @@ pub fn reset_config<R: Runtime>(app: AppHandle<R>, scope: String) -> Result<Conf
         &cfg,
         recovered_from_backup(&app),
         &CompliancePaths::resolve(&app),
+        first_run(&app),
     ))
 }
 
@@ -3199,6 +4654,32 @@ fn store_wallpaper(
     Ok((stored, bytes.len()))
 }
 
+/// 删除配置目录里**本壳生成**的旧壁纸文件（保留 `keep` 指定的那个名字）。
+///
+/// 壁纸落盘名带内容指纹，换一次图就是一个新文件；旧实现从不清理，反复导入会让配置目录
+/// 里堆着每次最多 8 MiB 的无主 PNG/JPEG。只认 [`config::is_generated_wallpaper_name`]
+/// 的形状，绝不碰用户自己放进来的文件。
+fn cleanup_wallpapers(dir: &std::path::Path, keep: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !config::is_generated_wallpaper_name(name) {
+            continue;
+        }
+        if Some(name) == keep {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            flog!("[fnos] 已清理旧登录壁纸：{name}");
+        }
+    }
+}
+
 /// 导入登录壁纸（Task 13b）：本项目**唯一**会按 UI 请求写文件的 IPC 命令，只授予设置窗。
 ///
 /// 为什么要宿主代写：设置窗是普通 webview，没有（也不该有）文件系统权限；而壁纸必须落在
@@ -3214,8 +4695,24 @@ fn store_wallpaper(
 /// 参数名走 tauri 的默认 camelCase 约定：JS 侧传 `{ name, dataBase64 }`
 /// （`ui/settings/bridge.js::importWallpaper`）。
 #[tauri::command]
-pub fn import_wallpaper(name: String, data_base64: String) -> Result<String, String> {
+pub fn import_wallpaper<R: Runtime>(
+    app: AppHandle<R>,
+    name: String,
+    data_base64: String,
+) -> Result<String, String> {
+    // 配置只读时连文件也不写：写进来的图没有任何地方能引用（set_config 会拒绝），
+    // 只会变成配置目录里的孤儿。
+    if app
+        .state::<AppState>()
+        .config_read_only
+        .load(Ordering::SeqCst)
+    {
+        return Err(CONFIG_READ_ONLY_MSG.into());
+    }
     let (stored, bytes) = store_wallpaper(&paths::config_dir(), &name, &data_base64)?;
+    // 注意：旧壁纸不在这里删。导入与「把配置指向新名字」是两步（设置页先 import 再
+    // set_config），如果 set_config 失败，这里删掉旧图就会让当前配置指向一个不存在的文件。
+    // 清理放在 set_config / reset_config 真正换掉文件名之后。
     // `stored` 是宿主自己算出来的 ASCII 名字（`[a-z0-9-_]` + 扩展名），不含换行、可以直接进日志
     flog!("[fnos] 登录壁纸已导入：{stored}（{bytes} 字节）");
     Ok(stored)
@@ -3291,10 +4788,25 @@ fn save_local_store(
         std::fs::create_dir_all(dir).map_err(|e| format!("配置目录不可写：{e}"))?;
     }
     let text = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("写入本地存储失败：{e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("替换本地存储失败：{e}"))
+    // 唯一临时名：固定名 `local-store.json.tmp` 在两次并发写时会互相截断，先写完的那份
+    // 被后写者的 rename 带走，留下坏 JSON（与 `Config::save` 修过的缺陷同型）。
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
+    if let Err(e) = std::fs::write(&tmp, text.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入本地存储失败：{e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换本地存储失败：{e}"));
+    }
+    Ok(())
 }
+
+/// 设置窗本地存储的写锁：`set_local_store` 是「读 → 改 → 写」三步，两次并发补丁不串行
+/// 就会互相覆盖（后写者基于旧快照）。单实例插件保证没有第二个进程，进程内互斥即可。
+static LOCAL_STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 把一次 patch 套到 store 上（纯函数，便于单测）。
 ///
@@ -3363,6 +4875,7 @@ pub fn get_local_store() -> Value {
 pub fn set_local_store(
     patch: std::collections::BTreeMap<String, Option<String>>,
 ) -> Result<Value, String> {
+    let _guard = LOCAL_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = local_store_path();
     let mut store = load_local_store(&path);
     apply_local_store_patch(&mut store, &patch)?;
@@ -3384,8 +4897,8 @@ pub fn set_local_store(
 /// 那一行固定代码），也只授设置窗、并在 `remote-deny.json` 里显式 deny。
 ///
 /// 日志只说**宿主做过的事**（fix round 1 / Minor 5）：`WebviewWindow::eval` 是单向的，宿主
-/// 拿不到页面里那个钩子的返回值——它可能因为「完美图标没配置 / 页面侧没有钩子 / 3 次额度
-/// 用尽」而**什么都不做**（`inject/shim.js::W.__FNOS_REQUEST_APP_ITEMS__`）。旧文案
+/// 拿不到页面里那个钩子的返回值——它可能因为「页面侧没有钩子 / 1 秒限速窗口内重复点击」
+/// 而**什么都不做**（`inject/shim.js::W.__FNOS_REQUEST_APP_ITEMS__`）。旧文案
 /// 「已请主窗口页面重新汇报启动台应用项列表」在没有钩子时就是一句没发生过的陈述。页面侧
 /// 是否真的把请求送出去，只能由页面自己的上报槽位体现（`get_page_report`）。
 #[tauri::command]
@@ -3404,6 +4917,250 @@ pub fn request_app_items<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 }
 
 // ---------- Rust 内部（非 IPC） ----------
+
+/// 「测试连接」的结果（设置页只负责展示，判定全部在宿主）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    /// `dns` / `tcp` / `tls` / `timeout` / `http` / `curl`。
+    pub stage: &'static str,
+    pub message: String,
+    pub status: Option<u16>,
+    pub latency_ms: u64,
+}
+
+/// 把 curl 的退出码 / HTTP 状态映射成给用户看的分阶段结论。
+fn connection_result_from_curl(
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+    latency_ms: u64,
+) -> ConnectionTestResult {
+    let detail = stderr.lines().next().unwrap_or("").trim().chars().take(200).collect::<String>();
+    let fail = |stage: &'static str, message: String| ConnectionTestResult {
+        ok: false,
+        stage,
+        message,
+        status: None,
+        latency_ms,
+    };
+    if code != 0 {
+        return match code {
+            6 => fail("dns", "DNS 解析失败（域名不存在或 DNS 不可用）".into()),
+            7 => fail("tcp", "TCP 连接失败（地址/端口不可达或被防火墙拦截）".into()),
+            28 => fail("timeout", "连接超时（网络不可达或服务无响应）".into()),
+            35 => fail("tls", "TLS 握手失败（协议/证书与服务器不匹配）".into()),
+            60 => fail(
+                "tls",
+                "证书校验失败（自签证书可在设置 → 通用开启「忽略 HTTPS 证书错误」，重启后重试）".into(),
+            ),
+            _ => fail(
+                "curl",
+                if detail.is_empty() {
+                    format!("连接失败（curl 退出码 {code}）")
+                } else {
+                    format!("连接失败（curl {code}：{detail}）")
+                },
+            ),
+        };
+    }
+    let status = stdout.trim().parse::<u16>().ok();
+    match status {
+        Some(s) if s > 0 => ConnectionTestResult {
+            ok: true,
+            stage: "http",
+            message: format!("服务器已响应（HTTP {s}）"),
+            status: Some(s),
+            latency_ms,
+        },
+        _ => fail("http", "服务器有响应，但没有返回可识别的 HTTP 状态".into()),
+    }
+}
+
+/// 在阻塞线程里调用系统 `curl.exe` 做连接测试：curl 退出码能区分 DNS / TCP /
+/// TLS / 超时，比手写 socket 更准确，也不需要新增 TLS 依赖。`-k` 只在用户已开启
+/// 「忽略 HTTPS 证书错误」时加，保证测试结果与实际 WebView 行为一致。
+fn run_connection_test(
+    target: &str,
+    ignore_cert: bool,
+    proxy: &str,
+) -> Result<ConnectionTestResult, String> {
+    use std::time::Instant;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("curl.exe");
+    cmd.args([
+        "-sS",
+        "-L",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "10",
+        "-o",
+        "NUL",
+        "-w",
+        "%{http_code}",
+    ]);
+    if ignore_cert && target.starts_with("https://") {
+        cmd.arg("-k");
+    }
+    let proxy = proxy.trim();
+    if !proxy.is_empty() {
+        cmd.arg("-x").arg(proxy);
+    }
+    cmd.arg(target);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let started = Instant::now();
+    let output = cmd
+        .output()
+        .map_err(|e| format!("无法运行 curl.exe（系统缺少 curl？）：{e}"))?;
+    let latency = started.elapsed().as_millis() as u64;
+    Ok(connection_result_from_curl(
+        output.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+        latency,
+    ))
+}
+
+/// 设置 → 高级「导出诊断信息」：把一个可回传的文本文件写到配置目录并选中它。
+///
+/// 只包含**排障需要的事实**：版本 / WebView2 / 路径 / 开关状态 / 页面加载状态 /
+/// 更新状态 / 最近日志。**绝不包含**自定义 CSS/JS、壁纸、代理密码或完整页面 URL
+/// 的查询串——只报 origin。
+#[tauri::command]
+pub fn export_diagnostics<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
+    let cfg = current(&app);
+    let state = app.state::<AppState>();
+    let load = state.load.lock().unwrap().clone();
+    let update = state.update.lock().unwrap().clone();
+    let config_path = Config::config_path();
+    let log_path = paths::config_dir().join(crate::logfile::LOG_FILE_NAME);
+    let origin = |raw: &str| {
+        config::parse_web_url(raw)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|| "（未配置/非法）".into())
+    };
+    let mut text = String::new();
+    text.push_str("fnOS Desktop diagnostics\n");
+    text.push_str(&format!("generated_unix_ms: {}\n", now_unix_ms()));
+    text.push_str(&format!("shell_version: {}\n", env!("CARGO_PKG_VERSION")));
+    text.push_str(&format!(
+        "webview2: {}\n",
+        tauri::webview_version().unwrap_or_else(|_| "unknown".into())
+    ));
+    text.push_str(&format!(
+        "os: {} {}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    text.push_str(&format!("config_path: {}\n", config_path.display()));
+    text.push_str(&format!("log_path: {}\n", log_path.display()));
+    text.push_str("\n[shell]\n");
+    text.push_str(&format!("home_origin: {}\n", origin(&cfg.shell.home_url)));
+    text.push_str(&format!("nas_origin: {}\n", origin(&cfg.shell.nas_url)));
+    text.push_str(&format!("inject_enabled: {}\n", cfg.shell.inject_enabled));
+    text.push_str(&format!("close_to_tray: {}\n", cfg.shell.close_to_tray));
+    text.push_str(&format!("dock_auto_hide: {}\n", cfg.shell.dock_auto_hide));
+    text.push_str(&format!("keepalive_minutes: {}\n", cfg.shell.keep_alive_minutes));
+    text.push_str(&format!("auto_start: {}\n", cfg.shell.auto_start));
+    text.push_str(&format!("restore_tabs: {}\n", cfg.shell.restore_tabs));
+    text.push_str(&format!(
+        "ignore_certificate_errors: {}\n",
+        cfg.shell.ignore_certificate_errors
+    ));
+    text.push_str(&format!(
+        "webview_proxy_configured: {}\n",
+        !cfg.shell.webview_proxy.trim().is_empty()
+    ));
+    text.push_str(&format!(
+        "update_proxy_configured: {}\n",
+        !cfg.shell.update_proxy.trim().is_empty()
+    ));
+    text.push_str(&format!(
+        "update_mirror_configured: {}\n",
+        !cfg.shell.update_mirror_prefix.trim().is_empty()
+    ));
+    text.push_str(&format!("enabled_origins: {:?}\n", cfg.mods.enabled_origins));
+    text.push_str("\n[load]\n");
+    text.push_str(&format!("phase: {:?}\n", load.phase));
+    text.push_str(&format!("error_page: {}\n", load.error_page));
+    text.push_str(&format!("failures: {}\n", load.failures));
+    text.push_str(&format!(
+        "last_url_origin: {}\n",
+        config::origin_of(&load.url).unwrap_or_else(|| "（无）".into())
+    ));
+    text.push_str(&format!(
+        "last_error: {}\n",
+        report::log_safe(load.last_error.as_deref().unwrap_or(""))
+    ));
+    text.push_str("\n[update]\n");
+    text.push_str(&format!("phase: {}\n", update.phase));
+    text.push_str(&format!(
+        "latest: {}\n",
+        update.latest.as_deref().unwrap_or("")
+    ));
+    text.push_str(&format!(
+        "message: {}\n",
+        report::log_safe(&update.message)
+    ));
+    text.push_str("\n[app.log tail]\n");
+    if let Ok(raw) = std::fs::read_to_string(&log_path) {
+        let lines: Vec<&str> = raw.lines().collect();
+        let start = lines.len().saturating_sub(400);
+        for line in &lines[start..] {
+            text.push_str(line);
+            text.push('\n');
+        }
+    } else {
+        text.push_str("（无法读取 app.log）\n");
+    }
+    let path = paths::config_dir().join(format!("diagnostics-{}.txt", now_unix_ms()));
+    std::fs::create_dir_all(paths::config_dir()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text.as_bytes()).map_err(|e| format!("写入诊断信息失败：{e}"))?;
+    flog!("[fnos] 诊断信息已导出：{}", path.display());
+    let _ = std::process::Command::new("explorer")
+        .arg(format!("/select,\"{}\"", path.display()))
+        .spawn();
+    Ok(path.display().to_string())
+}
+
+/// 设置页「测试连接」：URL 只接受 http(s)，不接受内嵌凭据；阻塞探测放线程池。
+#[tauri::command]
+pub async fn test_connection<R: Runtime>(
+    app: AppHandle<R>,
+    url: String,
+) -> Result<ConnectionTestResult, String> {
+    let parsed = config::parse_web_url(&url)
+        .ok_or_else(|| "地址不是合法的 http(s) URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("测试连接不接受带用户名密码的地址".into());
+    }
+    let cfg = current(&app);
+    let ignore_cert = cfg.shell.ignore_certificate_errors;
+    let proxy = cfg.shell.webview_proxy.clone();
+    let target = parsed.to_string();
+    tauri::async_runtime::spawn_blocking(move || run_connection_test(&target, ignore_cert, &proxy))
+        .await
+        .map_err(|e| format!("连接测试线程失败：{e}"))?
+}
+
+/// 设置页「立即重启」：证书 / 页面代理等启动级设置需要重启才能生效。
+#[tauri::command]
+pub fn restart_app<R: Runtime>(app: AppHandle<R>) {
+    flog!("[fnos] 用户请求重启程序");
+    app.restart();
+}
+
+/// 标题栏「有新版本」徽标点击：打开设置窗（只授 titlebar 的窄命令，内部复用 open_settings）。
+#[tauri::command]
+pub fn open_settings_window<R: Runtime>(app: AppHandle<R>) {
+    open_settings(&app);
+}
 
 pub fn open_settings<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window(SETTINGS_WINDOW) {
@@ -3480,11 +5237,18 @@ pub fn save_and_install_state<R: Runtime>(
     report: config::LoadReport,
 ) {
     let path = Config::config_path();
+    let write_protected = report.read_failed || report.schema_too_new;
     if report.read_failed {
         // 读失败 ≠ 新装：本次运行用默认配置，但绝不把默认值写回磁盘——
         // 原文件可能只是被临时占用/拒绝访问，覆盖它就是不可逆的数据丢失。
         flog!(
             "[fnos] 配置读取失败：本次启动使用默认配置且不写盘（原文件保留，路径 {}）",
+            path.display()
+        );
+    } else if report.schema_too_new {
+        // 新版本回滚：本版本无法安全解释 schemaVersion > 1 的配置，写盘会丢掉未知字段。
+        flog!(
+            "[fnos] 配置 schemaVersion 比本程序新：本次启动使用默认配置且不写盘（原文件已留 .bak，路径 {}）",
             path.display()
         );
     } else {
@@ -3498,12 +5262,17 @@ pub fn save_and_install_state<R: Runtime>(
         load: Mutex::new(LoadState::default()),
         recreate_error: Mutex::new(None),
         recovered_from_backup: AtomicBool::new(report.recovered_from_backup),
+        config_read_only: AtomicBool::new(write_protected),
+        first_run: AtomicBool::new(report.is_new),
         page_report: Mutex::new(None),
         app_items_report: Mutex::new(None),
         chunk_report: Mutex::new(None),
+        closed_tabs: Mutex::new(Vec::new()),
+        suspended_tabs: Mutex::new(std::collections::HashSet::new()),
         tabs: Mutex::new(TabState::with_main()),
         next_tab: AtomicU64::new(1),
         next_popup: AtomicU64::new(1),
+        title_sync_scheduled: AtomicBool::new(false),
         popup_recent: Mutex::new(Vec::new()),
         open_tabs: Mutex::new(std::collections::HashMap::new()),
         init_script: Mutex::new(None),
@@ -3547,6 +5316,11 @@ pub fn save_window_geom<R: Runtime>(app: &AppHandle<R>) {
     // 锁内 read-modify-write-save：并发的 set_config/reset_config 不能被这份几何克隆
     // 覆盖（Config::save 的 SAVE_LOCK 只防字节交错，不防丢失更新）。
     let state = app.state::<AppState>();
+    // 会话级只读（读失败 / schema 过新）：连窗口几何也不落盘——内存里这份是默认配置，
+    // 用它覆盖原文件就是一次静默降级。
+    if state.config_read_only.load(Ordering::SeqCst) {
+        return;
+    }
     let mut cfg = state.config.lock().unwrap();
     cfg.shell.window.w = size.width as f64 / scale;
     cfg.shell.window.h = size.height as f64 / scale;
@@ -3598,8 +5372,12 @@ mod tests {
         let end = src[start..].find("/// 循环取邻居标签").map(|i| start + i).unwrap_or(src.len());
         let body = &src[start..end];
         assert!(
-            body.contains(r#"matches!(action, "next" | "prev" | "close" | "new")"#),
+            body.contains(r#"matches!(action, "next" | "prev" | "close" | "new" | "reopen")"#),
             "动作必须在白名单里"
+        );
+        assert!(
+            body.contains("reopen_closed_tab"),
+            "Ctrl+Shift+T 必须接到恢复关闭标签的实现"
         );
         assert!(
             body.contains("action == \"exit-fullscreen\"") && body.contains("exit_fullscreen_if_needed"),
@@ -3619,7 +5397,7 @@ mod tests {
     /// 四个载荷键任一变化都必须判「需要重建」；其余（mods 字段、dockAutoHide、
     /// keepAliveMinutes、window 几何）都不能触发重建。
     #[test]
-    fn payload_changed_covers_exactly_the_four_reload_keys() {
+    fn payload_changed_covers_every_reload_key() {
         let base = Config::default();
         assert!(!payload_changed(&base, &base.clone()), "没变就不该重建");
 
@@ -3628,30 +5406,46 @@ mod tests {
         c.shell.inject_enabled = !base.shell.inject_enabled;
         assert!(payload_changed(&base, &c), "注入开关变了必须重建");
 
-        // ② homeUrl
+        // ② 解析后的主地址（homeUrl 与 nasUrl 都算）
         let mut c = base.clone();
         c.shell.home_url = "https://nas.example.com/".into();
         assert!(payload_changed(&base, &c), "启动地址变了必须重建");
+        let mut c = base.clone();
+        c.shell.nas_url = "https://ea121314.fnos.net/".into();
+        assert!(
+            payload_changed(&base, &c),
+            "桌面地址（nasUrl 优先于 homeUrl）变了必须重建"
+        );
 
-        // ③ 完美图标开关（决定 1 MiB 图标进不进载荷）
+        // ③ 运行时 origin 闸门集合（设置页「为当前站点注入」写的就是它）
+        let mut c = base.clone();
+        c.mods.enabled_origins.push("https://app.example.com".into());
+        assert!(payload_changed(&base, &c), "enabledOrigins 变了必须重建");
+
+        // ④ 完美图标开关（决定 1 MiB 图标进不进载荷）
         let mut c = base.clone();
         c.mods.launchpad_icon_scale_enabled = true;
         assert!(payload_changed(&base, &c), "完美图标开关变了必须重建");
 
-        // ④ 登录壁纸文件名（决定 binaryAssets 里嵌哪张图）
+        // ⑤ 登录壁纸文件名（决定 binaryAssets 里嵌哪张图）
         let mut c = base.clone();
         c.local.login_wallpaper_file_name = Some("wall-abc123.png".into());
         assert!(payload_changed(&base, &c), "登录壁纸变了必须重建");
 
-        // 反例：走免刷新通道的键都**不得**进判据（进了就是白重建一次窗口）
+        // 反例：走免刷新通道 / 与载荷无关的键都**不得**进判据（进了就是白重建一次窗口）
         let mut c = base.clone();
         c.shell.dock_auto_hide = !base.shell.dock_auto_hide;
         c.shell.keep_alive_minutes = 33;
+        c.shell.auto_start = !base.shell.auto_start;
+        c.shell.auto_check_updates = !base.shell.auto_check_updates;
+        c.shell.restore_tabs = !base.shell.restore_tabs;
+        c.shell.ignore_certificate_errors = !base.shell.ignore_certificate_errors;
+        c.shell.webview_proxy = "http://127.0.0.1:7890".into();
         c.mods.base_preset_enabled = !base.mods.base_preset_enabled;
         c.shell.window.w = base.shell.window.w + 10.0;
         assert!(
             !payload_changed(&base, &c),
-            "dockAutoHide / keepAliveMinutes / mods.* / 窗口几何走免刷新或与载荷无关，不得触发重建"
+            "dockAutoHide / keepAliveMinutes / autoStart / 证书/代理 / mods.* / 窗口几何不得触发重建"
         );
     }
 
@@ -3759,6 +5553,8 @@ mod tests {
             license_path: r"C:\app\fnos-mods\LICENSE".into(),
             notice_path: r"C:\app\fnos-mods\NOTICE".into(),
             recovered_from_backup: false,
+            max_wallpaper_bytes: config::MAX_WALLPAPER_BYTES,
+            first_run: false,
         };
         let json = serde_json::to_value(&meta).expect("Meta 必须可序列化");
         assert_eq!(json["licensePath"], r"C:\app\fnos-mods\LICENSE");
@@ -3766,6 +5562,12 @@ mod tests {
         // 既有字段不变（设置窗的「关于」页读的就是这些键）
         assert_eq!(json["webviewVersion"], "139.0.0.0");
         assert_eq!(json["configPath"], r"C:\cfg\config.json");
+        assert_eq!(
+            json["maxWallpaperBytes"],
+            serde_json::json!(config::MAX_WALLPAPER_BYTES),
+            "设置页的壁纸预检读这个字段（数值唯一来源仍是 config.rs）"
+        );
+        assert_eq!(json["firstRun"], serde_json::json!(false));
         assert!(json.get("license_path").is_none(), "键名必须是 camelCase");
     }
 
@@ -4211,6 +6013,12 @@ mod tests {
             ("tab_new", "allow-tab-new", true),
             ("tab_switch", "allow-tab-switch", true),
             ("tab_close", "allow-tab-close", true),
+            ("tab_reopen", "allow-tab-reopen", true),
+            ("tab_reload", "allow-tab-reload", false),
+            ("tab_close_others", "allow-tab-close-others", true),
+            ("tab_suspend", "allow-tab-suspend", false),
+            ("open_tab_menu", "allow-open-tab-menu", false),
+            ("open_settings_window", "allow-open-settings-window", false),
             ("set_fullscreen", "allow-set-fullscreen", false),
         ] {
             let sig = if is_async {
@@ -4242,11 +6050,16 @@ mod tests {
     /// 这里把它固化成一个每次 `cargo test` 都会跑的机械锁。
     #[test]
     fn every_ipc_command_is_registered_in_all_four_places() {
-        const CMDS: [&str; 16] = [
+        const CMDS: [&str; 20] = [
             "get_config",
             "set_config",
             "reload_main",
             "open_config_dir",
+            // 设置 → 高级（只授设置窗）
+            "open_log",
+            "restart_app",
+            "test_connection",
+            "export_diagnostics",
             "open_compliance",
             "open_url",
             "reset_config",
@@ -4526,19 +6339,27 @@ mod tests {
             !shim.contains("invoke("),
             "钩子仍然只能写 document.title，不得给页面开命令授权"
         );
-        // fix round 1 / Minor 5：3 次额度必须按**真的送出去的请求**结算，而不是按调用次数。
-        // 顺序是硬约束：先问「送出去了没有」，再计数——反过来就会把空转的调用也记账。
-        // （修复轮 22 起钩子用 `askForAppItemsNow(true)` 绕过「已配置」门——设置窗明确
-        // 来要时必须照发，否则用户永远配不了完美图标；「先结算后计数」的次序不变。）
+        // 手动请求从「每份文档终身 3 次」改成**速率限制**：终身额度会让设置页的
+        // 「读取应用列表」按钮在第 4 次点击后永久失效（哪怕前三次都成功），而宿主拿不到
+        // 页面钩子的返回值，UI 只能一直提示「再点一次」。
+        // 顺序仍是硬约束：先问「送出去了没有」，只有真的送出去才更新限速时间。
+        assert!(
+            !shim.contains("APP_ITEMS_MANUAL_LIMIT"),
+            "不得再使用终身次数上限（按钮会永久失效）"
+        );
+        assert!(
+            shim.contains("APP_ITEMS_MANUAL_MIN_MS"),
+            "必须有速率限制常量"
+        );
         let ask = shim
             .find("if (!askForAppItemsNow(true)) return false;")
-            .expect("钩子必须先判定请求有没有真的送出（Minor 5：额度不得被空转消耗）");
-        let count = shim
-            .find("appItemsManualCalls += 1;")
-            .expect("钩子必须仍然有次数上限");
+            .expect("钩子必须先判定请求有没有真的送出（空转不得消耗限速额度）");
+        let stamp = shim
+            .find("lastAppItemsManualAt = now;")
+            .expect("钩子必须在真的送出请求后记录时间");
         assert!(
-            ask < count,
-            "计数的位置必须在「真的送出去了」判定之后（先加一再看结果 = 旧缺陷）"
+            ask < stamp,
+            "记录时间的位置必须在「真的送出去了」判定之后（先记账再看结果 = 旧缺陷）"
         );
         // 修复轮 22：设置窗开着（宿主来要）时，「完美图标还没配置」不能成为拒绝上报的
         // 理由——列表恰恰是配置完美图标的**前提**。只有页面自己的自动重试循环才受该门约束。
@@ -4628,6 +6449,11 @@ mod tests {
         assert_ne!(page_key(&a), page_key(&other), "不同 path 是不同页面，不得合并");
         let frag = tauri::Url::parse("https://ea121314.fnos.net/relay#s2").unwrap();
         assert_eq!(page_key(&a), page_key(&frag), "fragment 不参与比对");
+        // 末尾斜杠只是重定向写法差异：`/app` 与 `/app/` 必须复用同一个标签。
+        let slash = tauri::Url::parse("https://ea121314.fnos.net/relay/").unwrap();
+        assert_eq!(page_key(&a), page_key(&slash), "末尾斜杠不得造成重复标签");
+        let root = tauri::Url::parse("https://ea121314.fnos.net/").unwrap();
+        assert_eq!(page_key(&root), "https://ea121314.fnos.net", "根路径也统一去掉末尾斜杠");
 
         let src = include_str!("commands.rs");
         let code_end = src.find("#[cfg(test)]").expect("测试模块存在");
@@ -4652,7 +6478,8 @@ mod tests {
             "开标签成功后必须登记复用键"
         );
         assert!(
-            code.contains(".retain(|_, l| l != &label);"),
+            code.contains(".retain(|_, l| l != &label);")
+                || code.contains(".retain(|_, l| l != label);"),
             "关标签必须清登记表"
         );
         // P1-7：窗口重建（正常窗 + 错误页）都必须把登记表清空——旧 tab-N label 已不存在
@@ -4660,6 +6487,49 @@ mod tests {
             code.matches("open_tabs.lock().unwrap().clear();").count(),
             2,
             "build_main_window_with 与 build_error_window 都要清空复用登记表"
+        );
+    }
+
+    /// 标签右键菜单（T14h）：菜单项可用状态纯函数 + id 解析。
+    #[test]
+    fn tab_menu_flags_and_id_parsing() {
+        // 空白处：只有「重新打开关闭的标签页」可用
+        let blank = tab_menu_flags(false, false, false, false, true);
+        assert!(blank.reopen, "有关闭历史时，空白处也能恢复");
+        assert!(!blank.reload && !blank.copy && !blank.suspend && !blank.close && !blank.close_others);
+        // 当前激活的普通标签：可重载/复制/关其它，但不能休眠自己
+        let active = tab_menu_flags(true, true, true, true, false);
+        assert!(active.reload && active.copy && active.close && active.close_others);
+        assert!(!active.suspend, "正在显示的标签不能休眠");
+        assert!(!active.reopen, "没有关闭历史时禁用恢复");
+        // 后台标签：可以休眠
+        let background = tab_menu_flags(true, true, false, false, false);
+        assert!(background.suspend);
+        assert!(!background.copy, "取不到 URL 时「复制地址」必须禁用");
+        // 桌面标签：重载/复制可用，关闭/休眠不可用
+        let home = tab_menu_flags(true, false, false, true, false);
+        assert!(home.reload && home.copy && home.close_others);
+        assert!(!home.close && !home.suspend);
+
+        assert_eq!(
+            parse_tab_menu_id("tabmenu:close:tab-3"),
+            Some(("close", "tab-3"))
+        );
+        assert_eq!(
+            parse_tab_menu_id("tabmenu:reopen:"),
+            Some(("reopen", ""))
+        );
+        assert_eq!(parse_tab_menu_id("close:tab-3"), None);
+        assert_eq!(parse_tab_menu_id("tabmenu:"), None);
+        assert_eq!(parse_tab_menu_id("tabmenu::x"), None);
+
+        // 原生菜单存在的原因（32px 的 titlebar 会裁掉 HTML 下拉菜单）
+        let js = include_str!("../../ui/settings/titlebar.js");
+        assert!(js.contains("invoke('open_tab_menu'"), "右键必须调用宿主原生菜单");
+        let html = include_str!("../../ui/settings/titlebar.html");
+        assert!(
+            !html.contains("tab-menu"),
+            "titlebar 不得再渲染会被 32px Webview 裁剪的 HTML 菜单"
         );
     }
 
@@ -4725,6 +6595,203 @@ mod tests {
             main_at < first_pos && first_pos < src.find("fn build_error_window").expect("错误页构建函数存在"),
             "第一条位置块必须落在主窗口构建函数内"
         );
+    }
+
+    /// 显示器变化（拔掉副屏 / 改分辨率 / 远程桌面）后，保存的窗口坐标可能落在**不存在**
+    /// 的屏幕上。判定用纯矩形逻辑单测；两条建窗路径都必须调用回正。
+    #[test]
+    fn saved_position_outside_every_monitor_is_recentered() {
+        let r = |x, y, w, h| PhysRect { x, y, w, h };
+        let primary = r(0, 0, 1920, 1080);
+        // 屏内 / 左侧副屏（负坐标）→ 不动
+        assert!(rect_has_visible_overlap(r(100, 100, 800, 600), primary));
+        assert!(rect_has_visible_overlap(r(-1500, 100, 800, 600), r(-1920, 0, 1920, 1080)));
+        // 只剩 10px 露在屏幕边缘：不算「找得到」
+        assert!(!rect_has_visible_overlap(r(1910, 100, 800, 600), primary));
+        // 完全在屏幕外（副屏已拔掉）
+        assert!(!rect_has_visible_overlap(r(3000, 3000, 800, 600), primary));
+        // 左下角只压住 100×100：仍然可点（≥64×32）
+        assert!(rect_has_visible_overlap(r(-700, 980, 800, 600), primary));
+
+        let src = include_str!("commands.rs");
+        let code_end = src.find("#[cfg(test)]").expect("测试模块存在");
+        let code = &src[..code_end];
+        assert_eq!(
+            code.matches("ensure_window_on_screen(&window);").count(),
+            2,
+            "主窗口与错误页两条建窗路径都要做可见性回正"
+        );
+    }
+
+    /// 渲染崩溃恢复 / 标签休眠 / 全局快捷键都必须在源码里接上（COM 行为无法单测）。
+    #[test]
+    fn webview_resilience_and_hotkey_are_wired() {
+        let src = include_str!("commands.rs");
+        let code_end = src.find("#[cfg(test)]").expect("测试模块存在");
+        let code = &src[..code_end];
+        assert!(code.contains("add_ProcessFailed") && code.contains("recover_webview_after_failure"));
+        assert!(code.contains("TrySuspend") && code.contains("Resume()"));
+        assert!(code.contains("pub fn tab_suspend<R: Runtime>"));
+        let main_rs = include_str!("main.rs");
+        assert!(
+            main_rs.contains("hotkey::install") && main_rs.contains("cfg.shell.global_hotkey_enabled")
+        );
+        let hotkey = include_str!("hotkey.rs");
+        assert!(hotkey.contains("RegisterHotKey") && hotkey.contains("WM_HOTKEY"));
+    }
+
+    /// 自签证书开关：默认关；打开后内容 Webview 才带浏览器参数（标题栏/设置页/错误页
+    /// 是本地资产，不该被影响）。
+    #[test]
+    fn certificate_override_is_opt_in_for_content_webviews() {
+        let mut cfg = Config::default();
+        assert!(additional_browser_args(&cfg).is_none(), "默认必须校验证书");
+        cfg.shell.ignore_certificate_errors = true;
+        assert_eq!(
+            additional_browser_args(&cfg).as_deref(),
+            Some("--ignore-certificate-errors")
+        );
+        let src = include_str!("commands.rs");
+        let code_end = src.find("#[cfg(test)]").expect("测试模块存在");
+        let code = &src[..code_end];
+        assert!(
+            code.contains("pub fn install_webview_browser_args")
+                && code.contains("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"),
+            "证书 / 代理必须走进程级 WebView2 环境变量（逐 Webview 传会导致环境状态冲突）"
+        );
+        let main_rs = include_str!("main.rs");
+        assert!(
+            main_rs.contains("install_webview_browser_args(&startup_cfg)"),
+            "main 必须在任何 Webview 创建之前设置环境变量"
+        );
+        assert!(
+            !code.contains("builder.additional_browser_args("),
+            "不得再逐 Webview 传 additional_browser_args（环境选项必须一致）"
+        );
+    }
+
+    /// 连接测试的 curl 退出码 → 分阶段结论（设置页直接展示这些文案）。
+    #[test]
+    fn connection_test_maps_curl_stages() {
+        let r = connection_result_from_curl(6, "", "", 5);
+        assert!(!r.ok && r.stage == "dns");
+        let r = connection_result_from_curl(7, "", "", 5);
+        assert!(!r.ok && r.stage == "tcp");
+        let r = connection_result_from_curl(28, "", "", 5000);
+        assert!(!r.ok && r.stage == "timeout");
+        let r = connection_result_from_curl(60, "", "", 5);
+        assert!(!r.ok && r.stage == "tls" && r.message.contains("自签证书"));
+        let r = connection_result_from_curl(0, "200", "", 123);
+        assert!(r.ok && r.stage == "http" && r.status == Some(200));
+        let r = connection_result_from_curl(0, "401", "", 123);
+        assert!(r.ok && r.status == Some(401), "401 代表服务可达，测试本身算成功");
+        let r = connection_result_from_curl(0, "000", "", 1);
+        assert!(!r.ok && r.stage == "http");
+    }
+
+    /// 页面代理：只接受规范化后的 scheme://host:port；空白/控制字符/路径/凭据一律拒绝。
+    #[test]
+    fn webview_proxy_is_canonicalized_and_strict() {
+        assert_eq!(validate_webview_proxy("").unwrap(), None);
+        assert_eq!(validate_webview_proxy("  ").unwrap(), None);
+        assert_eq!(
+            validate_webview_proxy("http://127.0.0.1:7890").unwrap().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            validate_webview_proxy("socks5://localhost:1080/").unwrap().as_deref(),
+            Some("socks5://localhost:1080")
+        );
+        for bad in [
+            "http://proxy.example.com/path",
+            "http://user:pass@proxy.example.com:8080",
+            "http://proxy.example.com:8080?x=1",
+            "ftp://proxy.example.com",
+            "http://bad host:80",
+            "http://",
+        ] {
+            assert!(validate_webview_proxy(bad).is_err(), "必须拒绝：{bad}");
+        }
+        let mut cfg = Config::default();
+        cfg.shell.webview_proxy = "http://127.0.0.1:7890".into();
+        assert_eq!(
+            additional_browser_args(&cfg).as_deref(),
+            Some(
+                "--proxy-server=http://127.0.0.1:7890 \
+                 --proxy-bypass-list=localhost;127.0.0.1;tauri.localhost"
+            )
+        );
+        cfg.shell.ignore_certificate_errors = true;
+        assert_eq!(
+            additional_browser_args(&cfg).as_deref(),
+            Some(
+                "--ignore-certificate-errors --proxy-server=http://127.0.0.1:7890 \
+                 --proxy-bypass-list=localhost;127.0.0.1;tauri.localhost"
+            )
+        );
+    }
+
+    /// 会话恢复的地址过滤：只留 http(s)、无凭据、按完整 URL 去重、限量。
+    #[test]
+    fn session_urls_are_filtered_and_capped() {
+        let mut raw = vec![
+            "https://a.example/x?y=1".to_string(),
+            "https://a.example/x?y=1".to_string(), // 完全重复
+            "https://a.example/x?y=2".to_string(), // query 不同：保留
+            "http://b.example/".to_string(),
+            "ftp://c.example/".to_string(),
+            "javascript:alert(1)".to_string(),
+            "https://user:pass@d.example/".to_string(),
+        ];
+        raw.extend((0..20).map(|i| format!("https://n{i}.example/")));
+        let out = sanitize_session_urls(raw);
+        assert_eq!(out[0], "https://a.example/x?y=1");
+        assert!(out.contains(&"https://a.example/x?y=2".to_string()));
+        assert!(out.contains(&"http://b.example/".to_string()));
+        assert!(!out.iter().any(|u| u.contains("ftp:")), "非 http(s) 必须丢弃");
+        assert!(!out.iter().any(|u| u.contains("javascript:")), "脚本地址必须丢弃");
+        assert!(!out.iter().any(|u| u.contains("pass@")), "带凭据的地址不得写盘");
+        assert!(out.len() <= MAX_SESSION_TABS, "会话数量必须受限");
+    }
+
+    /// Authenticode 签名钩子：配置指向脚本；没有证书环境变量时必须**跳过**而不是让构建失败。
+    #[test]
+    fn windows_signing_hook_is_wired_and_optional() {
+        let conf = include_str!("../tauri.conf.json");
+        assert!(
+            conf.contains("\"signCommand\"") && conf.contains("sign-windows.ps1"),
+            "tauri.conf.json 必须配置 Windows 签名命令"
+        );
+        let script = include_str!("../scripts/sign-windows.ps1");
+        for needle in [
+            "WINDOWS_CERTIFICATE",
+            "WINDOWS_CERTIFICATE_PASSWORD",
+            "signtool",
+            "exit 0",
+        ] {
+            assert!(script.contains(needle), "签名脚本缺少：{needle}");
+        }
+    }
+
+    /// 关闭历史：只留合法 http(s)、无凭据、标题截断、最多 10 条。
+    #[test]
+    fn closed_tab_history_is_sanitized() {
+        let mut raw = vec![
+            ClosedTab { url: "https://app.example/x".into(), title: "App".into() },
+            ClosedTab { url: "ftp://bad/".into(), title: "ftp".into() },
+            ClosedTab { url: "https://user:pass@app.example/".into(), title: "cred".into() },
+            ClosedTab { url: "https://app.example/y".into(), title: "t".repeat(500) },
+        ];
+        raw.extend((0..20).map(|i| ClosedTab {
+            url: format!("https://n{i}.example/"),
+            title: format!("n{i}"),
+        }));
+        let out = sanitize_closed_tabs(raw);
+        assert_eq!(out[0].url, "https://app.example/x");
+        assert_eq!(out[1].url, "https://app.example/y");
+        assert_eq!(out[1].title.chars().count(), 200, "标题必须截断");
+        assert!(out.len() <= MAX_CLOSED_TABS);
+        assert!(!out.iter().any(|t| t.url.contains("ftp:") || t.url.contains("pass@")));
     }
 
     /// 受信 origin / 完整配置推送范围：主页面、桌面根与授权页；应用页和第三方不拿。
@@ -4995,11 +7062,17 @@ mod tests {
             "任务栏必须支持副屏，并能从强杀后的 marker 恢复"
         );
         // fnOS 主页标签不可关闭（关了就没有「回桌面」的地方）
-        let close_at = src.find("pub async fn tab_close<R: Runtime>").expect("tab_close 必须存在");
-        let close_body = &src[close_at..close_at + 900];
+        let close_at = src
+            .find("fn close_tab_inner<R: Runtime>")
+            .expect("close_tab_inner 必须存在");
+        let close_body = &src[close_at..close_at + 1200];
         assert!(
             close_body.contains("if label == MAIN_WINDOW"),
-            "tab_close 必须拒绝关闭 fnOS 主页标签"
+            "关闭实现必须拒绝关闭 fnOS 主页标签"
+        );
+        assert!(
+            src.contains("pub async fn tab_close<R: Runtime>") && src.contains("close_tab_inner(&app, &label, true)"),
+            "tab_close 必须委托给 close_tab_inner 并记录恢复历史"
         );
         // 标签条授权只给 titlebar；各标签页承载的第三方页面没有任何授权。
         // 修复轮 3（用户要求「标签页合并到标题栏」）：右上 ─ □ × 在一行式栏内，
@@ -5014,6 +7087,12 @@ mod tests {
             "allow-tab-new",
             "allow-tab-switch",
             "allow-tab-close",
+            "allow-tab-reopen",
+            "allow-tab-reload",
+            "allow-tab-close-others",
+            "allow-tab-suspend",
+            "allow-open-tab-menu",
+            "allow-open-settings-window",
             "allow-set-fullscreen",
         ] {
             assert!(cap.contains(perm), "标签页栏缺少权限：{perm}");
@@ -5029,6 +7108,11 @@ mod tests {
             "tab_new",
             "tab_switch",
             "tab_close",
+            "tab_reopen",
+            "open_tab_menu",
+            "onAuxClick",
+            "onContextMenu",
+            "__FNOS_TOAST__",
             "set_fullscreen",
             "__FNOS_TABS_SET__",
             "__FNOS_WIN_MAX_SET__",

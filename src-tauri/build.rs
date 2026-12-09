@@ -39,6 +39,11 @@ fn main() {
             "set_config",
             "reload_main",
             "open_config_dir",
+            // 设置 → 高级「查看运行日志」：只打开配置目录里的 app.log（不接收路径）。
+            "open_log",
+            "restart_app",
+            "test_connection",
+            "export_diagnostics",
             // 关于页「查看」合规件（只认 license / notice，不接收路径）。
             "open_compliance",
             "open_url",
@@ -57,6 +62,14 @@ fn main() {
             "tab_new",
             "tab_switch",
             "tab_close",
+            "tab_reopen",
+            "tab_reload",
+            "tab_close_others",
+            "tab_suspend",
+            // 标签右键菜单（原生菜单；titlebar 只传标签与坐标）。
+            "open_tab_menu",
+            // 标签栏「有新版本」徽标 → 打开设置窗（只授 titlebar）。
+            "open_settings_window",
             // 全屏按钮 / Esc 退出全屏；同样只授 titlebar。
             "set_fullscreen",
         ]),

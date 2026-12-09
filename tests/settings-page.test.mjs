@@ -188,3 +188,129 @@ test('纪律：设置页不写 innerHTML / 不引入高开销样式', () => {
   // 注释里可以说明「不引入」，但不得真的声明它
   assert.ok(!/backdrop-filter\s*:/.test(CSS), '设置页不得引入背景模糊（低配机器上最贵的一笔）');
 });
+
+test('更新轮询只在进行中的阶段继续（终态停表）', () => {
+  for (const phase of ['checking', 'downloading', 'installing']) {
+    assert.equal(page.updatePollingActive({ phase }), true, phase);
+  }
+  for (const phase of ['idle', 'upToDate', 'ready', 'error', undefined]) {
+    assert.equal(page.updatePollingActive({ phase }), false, String(phase));
+  }
+  // 渲染/刷新路径必须真的用它停表，错误也要如实提示并停表
+  assert.ok(PAGE.includes('if (!updatePollingActive(status)) setPolling(false);'));
+  assert.ok(PAGE.includes('读取更新状态失败'));
+  // 安装按钮的 disabled 必须随阶段复位（安装失败后再次 ready 仍可点击）
+  assert.ok(PAGE.includes('install.disabled = !installVisible;'));
+});
+
+test('adoptConfig 重置逐项图标选择缓存（恢复默认后不会被旧选择写回）', () => {
+  page.state.iconSelection = { scale: ['old-app'], mask: [], redraw: {} };
+  const view = {
+    mods: {
+      launchpadIconScaleSelectedKeys: ['new-app'],
+      launchpadIconMaskOnlyKeys: [],
+      launchpadIconRedrawKeys: [],
+      launchpadIconRedrawMap: {},
+    },
+    shell: {},
+    local: {},
+    meta: {},
+  };
+  page.adoptConfig(view);
+  assert.deepEqual(page.state.iconSelection.scale, ['new-app']);
+  assert.deepEqual(page.state.iconSelection.mask, []);
+  assert.deepEqual(page.state.iconSelection.redraw, {});
+});
+
+test('开机自启与「查看日志」都有完整接线', () => {
+  assert.ok(HTML.includes('data-patch="shell.autoStart"'), '通用分页必须有开机自启开关');
+  assert.ok(HTML.includes('data-action="open-log"'), '高级分页必须有「查看日志」');
+  assert.ok(PAGE.includes('api.openLog()'), '设置页必须调用 openLog');
+  const BRIDGE = read('../ui/settings/bridge.js');
+  assert.ok(BRIDGE.includes('export function openLog'), 'bridge 必须导出 openLog');
+  assert.ok(BRIDGE.includes("invoke('open_log')"), 'bridge 必须调用 open_log');
+  // 上游设置窗口的残留必须彻底消失（命令已不存在，调用它就是运行期错误）
+  assert.ok(!BRIDGE.includes('openUpstreamSettings'), 'bridge 不得再导出已删除的命令');
+  assert.ok(!PAGE.includes('open-upstream-settings'), '设置页不得保留死分支');
+});
+
+test('首次引导：只在全新安装且未标记完成时显示；地址只收 http(s)', () => {
+  assert.equal(page.shouldShowWelcome({ firstRun: true }, null), true);
+  assert.equal(page.shouldShowWelcome({ firstRun: true }, { onboardingDone: 'true' }), false);
+  assert.equal(page.shouldShowWelcome({ firstRun: false }, null), false);
+  assert.equal(page.shouldShowWelcome(null, null), false);
+
+  assert.equal(page.normalizeNasUrl('https://192.168.1.10:5666'), 'https://192.168.1.10:5666/');
+  assert.equal(page.normalizeNasUrl('  http://nas.local:8000/webui  '), 'http://nas.local:8000/webui');
+  for (const bad of ['', 'not a url', 'ftp://nas.local', 'javascript:alert(1)', 'https://']) {
+    assert.equal(page.normalizeNasUrl(bad), null, `必须拒绝：${bad}`);
+  }
+  for (const id of ['welcome', 'welcomeNasUrl', 'welcomeSave', 'welcomePortal']) {
+    assert.ok(HTML.includes(`id="${id}"`), `缺少首次引导节点 ${id}`);
+  }
+  assert.ok(PAGE.includes('getLocalStore') && PAGE.includes('setLocalStore'), '首次引导必须用本地存储记 onboardingDone');
+  assert.ok(PAGE.includes("shell: { nasUrl: url }"), '首次引导保存 NAS 地址必须走 set_config');
+});
+
+test('更新代理 / 证书 / 会话恢复控件与无障碍属性齐备', () => {
+  for (const key of ['shell.updateProxy', 'shell.autoCheckUpdates', 'shell.ignoreCertificateErrors', 'shell.webviewProxy', 'shell.restoreTabs']) {
+    assert.ok(HTML.includes(`data-patch="${key}"`), `${key} 没有控件`);
+  }
+  assert.ok(HTML.includes('id="updateProgressBar"') && HTML.includes('role="progressbar"'),
+    '下载进度必须有 progressbar 语义');
+  assert.ok(HTML.includes('aria-live="polite"'), '更新文案必须有 aria-live');
+  assert.ok(PAGE.includes("setAttribute('aria-pressed'"), '分段/色板必须暴露 aria-pressed');
+  assert.ok(PAGE.includes('aria-valuenow'), '进度条必须同步 aria-valuenow');
+  assert.ok(PAGE.includes('refocusIconControl'), '逐项勾选后必须恢复键盘焦点');
+  assert.ok(PAGE.includes('indeterminate'), '总量未知时不得画成 100% 满条');
+});
+
+test('配置读取失败常驻错误条；保存与重载是两个错误域', () => {
+  for (const id of ['configError', 'configErrorText', 'configErrorRetry']) {
+    assert.ok(HTML.includes(`id="${id}"`), `缺少配置错误条节点 ${id}`);
+  }
+  assert.ok(PAGE.includes('setConfigUnavailable'), '读取失败必须禁用控件并显示常驻错误条');
+  assert.ok(PAGE.includes('setConfigAvailable'), '重试成功必须恢复控件');
+  assert.ok(PAGE.includes('已保存，但主窗口重载失败'), '重载失败不得谎报为「保存失败」');
+  assert.ok(PAGE.includes('state.configError'), '配置错误态必须阻止提交');
+});
+
+test('设置搜索 / NAS 地址簿 / 窗口选项 / 诊断入口齐备', () => {
+  assert.ok(HTML.includes('id="settingsSearch"'), '侧边栏必须有设置搜索');
+  assert.ok(HTML.includes('id="nasProfileList"') && HTML.includes('id="nasProfileAdd"'),
+    'NAS 地址簿必须有列表与添加控件');
+  for (const key of ['shell.alwaysOnTop', 'shell.startMinimized', 'shell.globalHotkeyEnabled']) {
+    assert.ok(HTML.includes(`data-patch="${key}"`), `${key} 没有控件`);
+  }
+  assert.ok(HTML.includes('data-action="restart-app"'), '必须能立即重启');
+  assert.ok(HTML.includes('data-action="export-diagnostics"'), '必须能导出诊断信息');
+  assert.ok(HTML.includes('id="nasUrlTest"') && HTML.includes('id="welcomeTest"'),
+    '通用与首次引导都必须有测试连接');
+  const BRIDGE = read('../ui/settings/bridge.js');
+  for (const fn of ['restartApp', 'testConnection', 'exportDiagnostics']) {
+    assert.ok(BRIDGE.includes(`export function ${fn}`), `bridge 缺 ${fn}`);
+  }
+  assert.equal(page.matchesSetting('Dock 自动隐藏', 'dock'), true);
+  assert.equal(page.matchesSetting('Dock 自动隐藏', '证书'), false);
+  assert.equal(page.matchesSetting('任意', ''), true);
+  assert.equal(page.nasProfileNameFromUrl('https://192.168.1.10:5666/x'), '192.168.1.10');
+  assert.equal(page.nasProfileNameFromUrl('not a url'), '');
+  assert.equal(page.nasProfileKey('https://nas.example'), 'https://nas.example/');
+});
+
+test('页面代理客户端预检与 Rust 约束一致', () => {
+  for (const ok of ['', 'http://127.0.0.1:7890', 'socks5://localhost:1080', 'https://proxy.example:8443/']) {
+    assert.equal(page.validWebviewProxy(ok), true, `必须放行：${ok}`);
+  }
+  for (const bad of ['http://proxy/x', 'http://user:pass@proxy:1', 'ftp://proxy:21', 'http://bad host:1', 'not a url']) {
+    assert.equal(page.validWebviewProxy(bad), false, `必须拒绝：${bad}`);
+  }
+});
+
+test('壁纸大小预检使用宿主下发的 meta，不在设置页复制数值', () => {
+  assert.ok(PAGE.includes('meta.maxWallpaperBytes'), '预检必须读宿主下发的上限');
+  assert.ok(!PAGE.includes('8 * 1024 * 1024'), '设置页不得复制壁纸字节上限');
+  // 契约测试同一条规则：唯一来源是 Rust 常量
+  const CONTRACT = read('./contract.test.mjs');
+  assert.ok(CONTRACT.includes('壁纸大小上限只有一个来源'), '契约锁必须仍在');
+});
