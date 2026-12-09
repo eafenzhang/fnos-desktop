@@ -118,3 +118,44 @@ test('selectionFromConfig / selectionPatch：读写往返且补丁形状稳定',
   assert.equal(items.iconNameFromPath('prefect_icon/one-panel.png'), 'one-panel');
   assert.equal(items.iconNameFromPath('nope'), '');
 });
+
+// ---------- 标题通道预算（契约《标题通道预算契约-2026-12-09》§5） ----------
+
+test('预算常量与严格计数：页面可控的字符串不算项数', () => {
+  assert.equal(items.APP_ITEMS_SINGLE_MAX_BYTES, 4000);
+  assert.equal(items.APP_ITEMS_CHUNK_BODY_MAX_BYTES, 3000);
+  assert.equal(items.APP_ITEMS_CHUNK_MAX, 8);
+  assert.equal(items.APP_ITEMS_TOTAL_MAX_BYTES, 24000, '24000 = 3000 × 8');
+  const T = 'FNOS_GET_LAUNCHPAD_APP_ITEMS';
+  assert.equal(items.tooLargeCount({ type: T, payload: { tooLarge: true, itemCount: 500 } }), 500);
+  assert.equal(items.tooLargeCount({ type: T, payload: { tooLarge: true, itemCount: '500' } }), null);
+  assert.equal(items.tooLargeCount({ type: 'OTHER', payload: { tooLarge: true, itemCount: 5 } }), null);
+  assert.equal(items.tooLargeCount({ type: T, payload: { tooLarge: false, itemCount: 5 } }), null);
+  assert.equal(items.tooLargeCount(null), null);
+});
+
+test('超预算文案：报项数与上限，并说明总开关仍可用', () => {
+  const msg = items.appItemsBudgetMessage({ itemCount: 1000 });
+  assert.equal(msg.code, 'too-large');
+  assert.ok(msg.text.includes('共 1000 项'), '必须报项数');
+  assert.ok(msg.text.includes('24000 字节'), '必须报通道上限');
+  assert.ok(msg.text.includes('总开关仍然可用'), '要说清总开关不受影响');
+  assert.ok(!msg.text.includes('前 1000 项'), '不得出现「前 N 项」的截断暗示');
+  // 项数不合法时按未知处理，不能编一个数字
+  assert.ok(items.appItemsBudgetMessage({ itemCount: null }).text.includes('应用列表过大'));
+});
+
+test('截断元数据四个字段缺一不可，缺了就当没有截断信息', () => {
+  const T = 'FNOS_GET_LAUNCHPAD_APP_ITEMS';
+  const ok = { truncated: true, totalCount: 500, shownCount: 200, reason: 'channel-budget' };
+  assert.deepEqual(items.truncationFromReport({ type: T, payload: ok }), ok);
+  for (const bad of [
+    { truncated: true, totalCount: 500, shownCount: 200 },
+    { truncated: true, totalCount: 500, reason: 'x' },
+    { truncated: true, shownCount: 200, reason: 'x' },
+    { truncated: true, totalCount: 500, shownCount: 200, reason: '' },
+    { truncated: false, totalCount: 500, shownCount: 200, reason: 'x' },
+  ]) {
+    assert.equal(items.truncationFromReport({ type: T, payload: bad }), null, JSON.stringify(bad));
+  }
+});

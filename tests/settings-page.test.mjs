@@ -945,3 +945,67 @@ test('F-B：写配置串行，先内容后开关', () => {
   assert.ok(HTML.includes('需先打开上方「自定义代码」才能编辑'), '行内说明必须写清原因');
   assert.ok(!/data-patch="local\.(customCssCode|customJsCode)"[^>]*\sdisabled/.test(HTML), '禁用态由 JS 推导，不能写死在 HTML');
 });
+
+// ---------- 完美图标逐项：诚实空态 / 超预算 / 截断元数据 ----------
+
+test('完美图标：没打开过启动台时给引导空态，读取按钮保持可点', async () => {
+  page.state.iconItems = null;
+  page.state.iconItemsNote = '';
+  page.state.iconTruncation = null;
+  let t = 0;
+  await page.loadIconItems({
+    request: async () => {},
+    getReport: async () => ({}),
+    sleep: async () => { t += 100; },
+    now: () => t,
+    waitMs: 300,
+    pollMs: 0,
+  });
+  assert.deepEqual(page.state.iconItems, [], '空态必须是 []（能渲染出说明），不是 null');
+  assert.ok(page.state.iconItemsNote.includes('先打开一次启动台'), '必须引导用户先打开启动台');
+  assert.ok(page.state.iconItemsNote.includes('重试读取'), '文案要指向可重新读取');
+  assert.equal(page.state.iconTruncation, null);
+  assert.ok(PAGE.includes("setRefreshLabel('重试读取')"), '空态时按钮文案要变成「重试读取」，不能在加载后置灰');
+});
+
+test('完美图标：上报超预算时如实给项数与上限，不给出可勾选的部分列表', async () => {
+  const report = { type: 'FNOS_GET_LAUNCHPAD_APP_ITEMS', payload: { tooLarge: true, itemCount: 1000 } };
+  await page.loadIconItems({
+    request: async () => {},
+    getReport: async () => ({ appItems: report }),
+    sleep: async () => {},
+    now: () => 0,
+    waitMs: 100,
+    pollMs: 0,
+  });
+  assert.deepEqual(page.state.iconItems, [], '超预算不得显示「前 N 项」让用户勾选');
+  assert.ok(page.state.iconItemsNote.includes('共 1000 项'), '必须如实报出项数');
+  assert.ok(page.state.iconItemsNote.includes('24000'), '必须报出通道上限');
+  assert.ok(page.state.iconItemsNote.includes('总开关仍然可用'), '要说清完美图标总开关仍可用');
+});
+
+test('完美图标：宿主带截断元数据时显示「仅加载前 N 项，共 M 项」，条目仍可选', async () => {
+  const report = {
+    type: 'FNOS_GET_LAUNCHPAD_APP_ITEMS',
+    payload: {
+      items: [{ key: 'app-a', title: '应用 A' }, { key: 'app-b', title: '应用 B' }],
+      truncated: true,
+      totalCount: 500,
+      shownCount: 2,
+      reason: 'channel-budget',
+    },
+  };
+  await page.loadIconItems({
+    request: async () => {},
+    getReport: async () => ({ appItems: report }),
+    sleep: async () => {},
+    now: () => 0,
+    waitMs: 100,
+    pollMs: 0,
+  });
+  assert.equal(page.state.iconItems.length, 2, '已加载的条目必须可选（不能因为截断就清空）');
+  assert.deepEqual(page.state.iconTruncation,
+    { truncated: true, totalCount: 500, shownCount: 2, reason: 'channel-budget' });
+  assert.ok(PAGE.includes('仅加载前 ${state.iconTruncation.shownCount} 项'), '横幅文案要带已加载项数');
+  assert.ok(HTML.includes('id="iconItemsBanner"'), '横幅节点必须存在');
+});

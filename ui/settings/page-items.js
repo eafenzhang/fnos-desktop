@@ -55,6 +55,61 @@ export function isTooLargeReport(report) {
   return !!payload && typeof payload === 'object' && payload.tooLarge === true;
 }
 
+// ---------- 通道预算（契约《标题通道预算契约-2026-12-09》§1/§5） ----------
+// 这四个数是页面上报侧的硬上限，唯一事实来源在 Rust（report.rs / shim.js）；
+// 前端只读这四个常量，别在别处再写 4000 / 3000 / 8 / 24000。
+
+/** 单条上报正文上限（`FNOSREPORT:` 前缀另计）。 */
+export const APP_ITEMS_SINGLE_MAX_BYTES = 4000;
+/** 分片单片正文上限。 */
+export const APP_ITEMS_CHUNK_BODY_MAX_BYTES = 3000;
+/** 分片片数上限。 */
+export const APP_ITEMS_CHUNK_MAX = 8;
+/** 分片总闸 = 单片 × 片数（超过就诚实失败，不截断）。 */
+export const APP_ITEMS_TOTAL_MAX_BYTES = APP_ITEMS_CHUNK_BODY_MAX_BYTES * APP_ITEMS_CHUNK_MAX;
+
+/** 诊断里的项数：非 tooLarge / 项数不是整数（页面可控的字符串也算）→ `null`。 */
+export function tooLargeCount(report) {
+  if (!isTooLargeReport(report)) return null;
+  const count = report.payload.itemCount;
+  return Number.isInteger(count) && count >= 0 ? count : null;
+}
+
+/**
+ * 超预算时给 UI 的一句话（纯函数；调用方用 textContent 渲染）。
+ * 契约 §3：**不显示「前 N 项」让用户勾选**，如实说清项数与上限；总开关仍然可用。
+ */
+export function appItemsBudgetMessage({ itemCount, limitBytes = APP_ITEMS_TOTAL_MAX_BYTES } = {}) {
+  const n = Number.isInteger(itemCount) && itemCount >= 0 ? itemCount : null;
+  const limit = Number.isFinite(limitBytes) && limitBytes > 0 ? limitBytes : APP_ITEMS_TOTAL_MAX_BYTES;
+  // 每项上报副本约 90 B（剥掉 iconSrc 后，见契约 §0 的实测），只用于「约 N 项」的量级，不参与判定。
+  const approx = Math.max(1, Math.floor(limit / 90));
+  const head = n == null ? '应用列表过大' : `应用列表过大：共 ${n} 项`;
+  return {
+    code: 'too-large',
+    text: `${head}，逐项通道上限 ${limit} 字节（约 ${approx} 项）。`
+      + '逐项设置暂不可用，「完美图标」总开关仍然可用。',
+  };
+}
+
+/**
+ * 上报里若带了「截断」元数据（契约 §4：`truncated/totalCount/shownCount/reason`
+ * 四个字段缺一不可），透出给 UI 常驻横幅；当前宿主不会发，将来加了才用。
+ * 字段不齐 → `null`（按「没有截断信息」处理，绝不猜）。
+ */
+export function truncationFromReport(report) {
+  if (!report || typeof report !== 'object') return null;
+  if (APP_ITEM_REPORT_TYPES.indexOf(report.type) < 0) return null;
+  const payload = report.payload;
+  if (!payload || typeof payload !== 'object') return null;
+  if (payload.truncated !== true) return null;
+  const { totalCount, shownCount, reason } = payload;
+  if (!Number.isInteger(totalCount) || totalCount < 0) return null;
+  if (!Number.isInteger(shownCount) || shownCount < 0) return null;
+  if (typeof reason !== 'string' || !reason) return null;
+  return { truncated: true, totalCount, shownCount, reason };
+}
+
 /**
  * 从页面上报里取应用项；取不到（没上报 / 形状不对）返回 `null`。
  * 每一项必须有非空字符串 `key`；`title` / `iconSrc` 只作为**显示用**的可选字段。

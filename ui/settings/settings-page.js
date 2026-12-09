@@ -13,12 +13,15 @@ import * as api from './bridge.js';
 import {
   PREFECT_ICONS,
   applyIconSelection,
+  appItemsBudgetMessage,
   appItemsFromReport,
   isTooLargeReport,
   pickReportSlots,
   prefectIconPath,
   selectionFromConfig,
   selectionPatch,
+  tooLargeCount,
+  truncationFromReport,
 } from './page-items.js';
 
 /** 分页顺序（侧边栏与面板的 `data-section` / `data-panel` 必须与它一致）。 */
@@ -153,6 +156,8 @@ export const state = {
   iconItems: null,
   /** 完美图标逐项：空态文案（区分「没读过」「确实 0 个」「列表过大」）。 */
   iconItemsNote: '',
+  /** 完美图标逐项：上报带了截断元数据时的横幅（契约 §4 四个字段齐全才有值）。 */
+  iconTruncation: null,
   /** 完美图标逐项：当前选择 `{scale, mask, redraw}`。 */
   iconSelection: null,
   /** 设置窗本地存储（`local-store.json`）：首次引导的 onboardingDone 等。 */
@@ -1426,13 +1431,22 @@ export function renderIconItems() {
   if (!doc) return;
   const list = doc.getElementById('iconItemsList');
   if (!list) return;
+  const banner = doc.getElementById('iconItemsBanner');
+  if (banner) {
+    // 契约 §4：只有宿主带上 truncated/totalCount/shownCount/reason 四个字段才显示横幅。
+    banner.hidden = !state.iconTruncation;
+    banner.textContent = state.iconTruncation
+      ? `仅加载前 ${state.iconTruncation.shownCount} 项，共 ${state.iconTruncation.totalCount} 项`
+        + `（${state.iconTruncation.reason}）；已加载的条目仍可选择，未加载的条目不在列表里。`
+      : '';
+  }
   if (!state.iconItems) return; // 还没读取：保留提示语
   const sel = readIconSelection();
   list.textContent = '';
   if (state.iconItems.length === 0) {
     const empty = doc.createElement('div');
     empty.className = 'items-empty';
-    // 空态原因由 loadIconItems 写入：读不到 / 确实 0 个 / 列表过大，三者的提示不能一样。
+    // 空态原因由 loadIconItems 写入：没开过启动台 / 读不到 / 确实 0 个 / 列表过大，提示不能一样。
     empty.textContent = state.iconItemsNote
       || '没有读到应用。先打开一次启动台，再点「读取应用列表」。';
     list.appendChild(empty);
@@ -1518,6 +1532,8 @@ export function renderIconItems() {
 /**
  * 从主窗口页面读启动台应用列表：请页面重新汇报（`request_app_items`），再在有界窗口里
  * 轮询 `get_page_report` 的信封。拿不到就如实说明（不编假列表）。
+ *
+ * 三种「空」必须分开：没打开过启动台 / 页面回报 0 个 / 列表超出通道预算。
  */
 export async function loadIconItems(deps = {}) {
   const doc = dom();
@@ -1528,13 +1544,26 @@ export async function loadIconItems(deps = {}) {
   const request = deps.request || api.requestAppItems;
   const waitMs = deps.waitMs || APP_ITEMS_WAIT_MS;
   const pollMs = deps.pollMs || APP_ITEMS_POLL_MS;
+  const setRefreshLabel = (text) => {
+    const btn = doc && doc.getElementById('iconItemsRefresh');
+    if (btn) btn.textContent = text;
+  };
+  // 空态统一入口：列表清空 + 原因写进去 + 按钮保持可点（改成「重试读取」）。
+  const showEmpty = (note) => {
+    state.iconItems = [];
+    state.iconTruncation = null;
+    state.iconItemsNote = note;
+    if (hint) hint.textContent = note;
+    setRefreshLabel('重试读取');
+    renderIconItems();
+    return state.iconItems;
+  };
 
   if (hint) hint.textContent = '正在读取应用列表…';
   try {
     await request();
   } catch (e) {
-    if (hint) hint.textContent = `读取失败：${(e && e.message) || e}（主窗口没打开？）`;
-    return null;
+    return showEmpty(`读取失败：${(e && e.message) || e}（主窗口没打开？）。打开主窗口后再点「重试读取」。`);
   }
   const deadline = now() + waitMs;
   do {
@@ -1547,21 +1576,17 @@ export async function loadIconItems(deps = {}) {
     }
     const slots = pickReportSlots(envelope);
     if (isTooLargeReport(slots.appItems)) {
-      const payload = slots.appItems.payload || {};
-      const count = Number(payload.itemCount) || 0;
-      state.iconItems = [];
-      state.iconItemsNote = `应用太多（${count} 个），逐项列表超出上报预算；请减少启动台应用，或直接手改 config.json 的 launchpadIconRedrawMap。`;
-      if (hint) hint.textContent = state.iconItemsNote;
-      renderIconItems();
-      return state.iconItems;
+      // 契约 §3：超预算「诚实失败」——不截断、不显示「前 N 项」让用户勾选。
+      const budget = appItemsBudgetMessage({ itemCount: tooLargeCount(slots.appItems) });
+      return showEmpty(budget.text);
     }
     const items = appItemsFromReport(slots.appItems);
     if (items && items.length >= 0) {
       state.iconItems = items;
-      state.iconItemsNote = items.length
-        ? ''
-        : '页面回报了 0 个应用（启动台为空？）。';
+      state.iconTruncation = truncationFromReport(slots.appItems);
+      state.iconItemsNote = items.length ? '' : '页面回报了 0 个应用（启动台为空？）。';
       state.iconSelection = selectionFromConfig(state.config && state.config.mods);
+      setRefreshLabel('读取应用列表');
       if (hint) {
         hint.textContent = items.length
           ? `共 ${items.length} 个应用；勾选后立即生效（需先开启上方「完美图标」）。`
@@ -1571,8 +1596,8 @@ export async function loadIconItems(deps = {}) {
       return state.iconItems;
     }
   } while (now() < deadline);
-  if (hint) hint.textContent = '没有等到应用列表。先打开一次启动台，再点「读取应用列表」。';
-  return null;
+  // 最常见的原因：还没打开过启动台——页面侧收集不到应用，自然没有上报。
+  return showEmpty('还没有读到启动台应用。请先打开一次启动台（桌面应用列表），再点「重试读取」。');
 }
 
 // ---------- 高级：登录壁纸 ----------
