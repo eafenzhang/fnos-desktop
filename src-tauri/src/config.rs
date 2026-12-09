@@ -334,6 +334,96 @@ impl Default for Config {
     }
 }
 
+/// 一个配置键改完之后，用户必须等到什么时候才能看到效果。
+///
+/// 唯一依据：`docs/product/配置生效通道-2026-12-09.md`。六个判据都是「用户做完改动后
+/// 必须发生什么」，不是「代码在哪读它」——后者写在 [`KeyChannel::consumer`] 里。
+#[allow(dead_code)] // BE-2 本轮只建表；读表的是测试，生产代码下一轮接入
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyChannel {
+    /// 活页面 / 活窗口即时生效（载荷推送或宿主即时动作）
+    Immediate,
+    /// 初始化脚本 / 建窗地址 / 嵌入资源变了 → 必须重建主窗口
+    ReloadMain,
+    /// 进程级 WebView2 参数或启动级注册 → 必须重启进程
+    RestartApp,
+    /// 启动装配时读一次 → 下次启动生效
+    NextLaunch,
+    /// 页面侧没有 `storage.onChanged` 分支 → 新文档才生效
+    NextDocument,
+    /// 本壳无运行时消费（UI 自用 / 兼容键 / 只读判据）
+    PersistedOnly,
+}
+
+/// 配置键 → 生效通道。`key` 与设置页 `data-patch` 同形：`<段>.<camelCase 键>`
+/// （根键 `schemaVersion` 没有段前缀）。
+#[allow(dead_code)] // BE-2 本轮只建表；读表的是测试，生产代码下一轮接入
+pub struct KeyChannel {
+    pub key: &'static str,
+    pub channel: ApplyChannel,
+    /// 真实消费点（文件级，供评审与漂移排查）；**不参与判据**，避免改注释就红。
+    pub consumer: &'static str,
+}
+
+/// 47 个配置键的生效通道总表（顺序按契约 §2）。
+///
+/// **本轮（BE-2）只建表 + 加锁**：接入 `payload_changed` / 前端提示是下一轮，因此这三项
+/// 在非测试构建里暂时没有读者，显式 `allow(dead_code)` 而不是把它们藏起来。
+#[allow(dead_code)]
+pub const CONFIG_KEY_CHANNELS: [KeyChannel; 47] = [
+    // 根段（1）
+    KeyChannel { key: "schemaVersion", channel: ApplyChannel::PersistedOnly, consumer: "config.rs 加载分支" },
+    // mods（25）
+    KeyChannel { key: "mods.enabledOrigins", channel: ApplyChannel::ReloadMain, consumer: "commands.rs shell_origins" },
+    KeyChannel { key: "mods.autoEnableSuspectedFnOS", channel: ApplyChannel::NextDocument, consumer: "content-script.js" },
+    KeyChannel { key: "mods.basePresetEnabled", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.windowAnimationBlurEnabled", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.titlebarStyle", channel: ApplyChannel::Immediate, consumer: "content-script.js / bootstrap.js" },
+    KeyChannel { key: "mods.launchpadStyle", channel: ApplyChannel::Immediate, consumer: "content-script.js / bootstrap.js" },
+    KeyChannel { key: "mods.desktopIconLayoutEnabled", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.desktopIconLayoutMode", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.desktopIconPerColumn", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.desktopIconPerColumnEnabled", channel: ApplyChannel::PersistedOnly, consumer: "config.rs 旧布尔迁移" },
+    KeyChannel { key: "mods.launchpadIconScaleEnabled", channel: ApplyChannel::ReloadMain, consumer: "injector.rs perfect_icon_enabled" },
+    KeyChannel { key: "mods.launchpadIconScaleSelectedKeys", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.launchpadIconMaskOnlyKeys", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.launchpadIconRedrawKeys", channel: ApplyChannel::Immediate, consumer: "content-script.js / config.rs retain" },
+    KeyChannel { key: "mods.launchpadIconRedrawMap", channel: ApplyChannel::Immediate, consumer: "content-script.js / config.rs retain" },
+    KeyChannel { key: "mods.brandColor", channel: ApplyChannel::Immediate, consumer: "content-script.js / config.rs normalize" },
+    KeyChannel { key: "mods.fontOverrideEnabled", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.fontFamily", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.fontMonospaceFamily", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.fontWeight", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.fontFeatureSettings", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.fontFaceName", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.fontUrl", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.customCodeEnabled", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "mods.lockscreenDefaultUsername", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    // local（3）
+    KeyChannel { key: "local.customCssCode", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "local.customJsCode", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel { key: "local.loginWallpaperFileName", channel: ApplyChannel::ReloadMain, consumer: "injector.rs load_wallpaper_from" },
+    // shell（18）
+    KeyChannel { key: "shell.homeUrl", channel: ApplyChannel::ReloadMain, consumer: "commands.rs resolve_main_url" },
+    KeyChannel { key: "shell.nasUrl", channel: ApplyChannel::ReloadMain, consumer: "commands.rs resolve_main_url" },
+    KeyChannel { key: "shell.nasProfiles", channel: ApplyChannel::PersistedOnly, consumer: "settings-page.js 地址簿" },
+    KeyChannel { key: "shell.injectEnabled", channel: ApplyChannel::ReloadMain, consumer: "commands.rs payload_changed" },
+    KeyChannel { key: "shell.closeToTray", channel: ApplyChannel::Immediate, consumer: "commands.rs close_to_tray" },
+    KeyChannel { key: "shell.dockAutoHide", channel: ApplyChannel::Immediate, consumer: "commands.rs apply_to_page" },
+    KeyChannel { key: "shell.keepAliveMinutes", channel: ApplyChannel::Immediate, consumer: "commands.rs apply_to_page" },
+    KeyChannel { key: "shell.updateMirrorPrefix", channel: ApplyChannel::Immediate, consumer: "updater.rs run_check" },
+    KeyChannel { key: "shell.updateProxy", channel: ApplyChannel::Immediate, consumer: "updater.rs run_check" },
+    KeyChannel { key: "shell.ignoreCertificateErrors", channel: ApplyChannel::RestartApp, consumer: "commands.rs additional_browser_args" },
+    KeyChannel { key: "shell.webviewProxy", channel: ApplyChannel::RestartApp, consumer: "commands.rs install_webview_browser_args" },
+    KeyChannel { key: "shell.restoreTabs", channel: ApplyChannel::NextLaunch, consumer: "commands.rs 启动会话恢复" },
+    KeyChannel { key: "shell.alwaysOnTop", channel: ApplyChannel::Immediate, consumer: "commands.rs 活窗口 set_always_on_top" },
+    KeyChannel { key: "shell.startMinimized", channel: ApplyChannel::NextLaunch, consumer: "main.rs" },
+    KeyChannel { key: "shell.globalHotkeyEnabled", channel: ApplyChannel::RestartApp, consumer: "main.rs hotkey::install" },
+    KeyChannel { key: "shell.autoCheckUpdates", channel: ApplyChannel::NextLaunch, consumer: "main.rs" },
+    KeyChannel { key: "shell.autoStart", channel: ApplyChannel::NextLaunch, consumer: "main.rs / autostart.rs" },
+    KeyChannel { key: "shell.window", channel: ApplyChannel::PersistedOnly, consumer: "commands.rs 建窗 / save_window_geom" },
+];
+
 /// 品牌色明度的合法区间（HSL 的 L，取值 0.0–1.0）。
 const BRAND_LIGHTNESS_MIN: f64 = 0.30;
 const BRAND_LIGHTNESS_MAX: f64 = 0.70;
@@ -2692,5 +2782,119 @@ mod tests {
     #[test]
     fn wallpaper_size_cap_is_eight_mib() {
         assert_eq!(MAX_WALLPAPER_BYTES, 8 * 1024 * 1024);
+    }
+
+    // ---- BE-2：47 键「生效通道」表的锁（L1–L3）----
+    // 契约：docs/product/配置生效通道-2026-12-09.md §4。本轮只建表，接入
+    // `payload_changed` / 前端提示是下一轮，所以锁只断言「表 == 现状」。
+
+    /// L1：表长 47、`key` 唯一、无未知段前缀，且 6 条通道的条数与会话契约 §2 的计数一致。
+    #[test]
+    fn key_channel_table_is_complete_and_unique() {
+        assert_eq!(CONFIG_KEY_CHANNELS.len(), 47, "契约 §2 的 47 键，不多不少");
+        let mut seen = std::collections::BTreeSet::new();
+        for kc in CONFIG_KEY_CHANNELS.iter() {
+            assert!(seen.insert(kc.key), "重复登记：{}", kc.key);
+            match kc.key.split_once('.') {
+                // 根键没有段前缀，契约里只有 schemaVersion 一个
+                None => assert_eq!(kc.key, "schemaVersion", "根键只允许 schemaVersion：{}", kc.key),
+                Some((section, name)) => {
+                    assert!(
+                        matches!(section, "mods" | "local" | "shell"),
+                        "未知段前缀：{}",
+                        kc.key
+                    );
+                    assert!(
+                        !name.is_empty() && !name.contains('.'),
+                        "键名必须是一层 camelCase：{}",
+                        kc.key
+                    );
+                    assert!(
+                        name.chars().next().is_some_and(|c| c.is_ascii_lowercase()),
+                        "键名必须 camelCase（首字母小写）：{}",
+                        kc.key
+                    );
+                }
+            }
+        }
+        let count = |c: ApplyChannel| CONFIG_KEY_CHANNELS.iter().filter(|k| k.channel == c).count();
+        assert_eq!(count(ApplyChannel::Immediate), 29, "即时");
+        assert_eq!(count(ApplyChannel::ReloadMain), 6, "主窗口重建");
+        assert_eq!(count(ApplyChannel::RestartApp), 3, "需重启");
+        assert_eq!(count(ApplyChannel::NextLaunch), 4, "下次启动");
+        assert_eq!(count(ApplyChannel::NextDocument), 1, "下次文档");
+        assert_eq!(count(ApplyChannel::PersistedOnly), 4, "仅持久化");
+    }
+
+    /// L2：表的键集合 == `Config::default()` 序列化后**递归展开**的路径集合。
+    ///
+    /// 展开规则：根 + 三个段展开一层，其余按叶子（`shell.window` 是契约里的单个键；
+    /// `mods.launchpadIconRedrawMap` 默认是空对象，也只能当叶子）。这是「新增配置键
+    /// 必然要么进表、要么这里红」的根锁。
+    #[test]
+    fn key_channel_table_covers_every_serialized_config_path() {
+        fn expand(
+            value: &Value,
+            prefix: &str,
+            depth: usize,
+            out: &mut std::collections::BTreeSet<String>,
+        ) {
+            if depth < 2 {
+                if let Some(map) = value.as_object() {
+                    for (name, child) in map {
+                        let path = if prefix.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{prefix}.{name}")
+                        };
+                        expand(child, &path, depth + 1, out);
+                    }
+                    return;
+                }
+            }
+            out.insert(prefix.to_string());
+        }
+
+        let value = serde_json::to_value(Config::default()).expect("默认配置必须可序列化");
+        let mut derived = std::collections::BTreeSet::new();
+        expand(&value, "", 0, &mut derived);
+        assert_eq!(derived.len(), 47, "默认配置展开后应恰好 47 个键：{derived:?}");
+
+        let table: std::collections::BTreeSet<&str> =
+            CONFIG_KEY_CHANNELS.iter().map(|kc| kc.key).collect();
+        let derived_refs: std::collections::BTreeSet<&str> =
+            derived.iter().map(String::as_str).collect();
+        assert_eq!(
+            table, derived_refs,
+            "有配置键没登记生效通道，或表里登记了不存在的键"
+        );
+    }
+
+    /// L3：设置页每个 `data-patch` 控件键都在表里，且**不是**「仅持久化」——
+    /// 有控件就必须有用户能感知的行为，否则就是「改了没反应」。
+    #[test]
+    fn every_settings_control_key_has_a_real_channel() {
+        let html = include_str!("../../ui/settings/settings.html");
+        let keys: Vec<&str> = html
+            .split("data-patch=\"")
+            .skip(1)
+            .filter_map(|chunk| chunk.split('"').next())
+            .collect();
+        assert_eq!(
+            keys.len(),
+            35,
+            "设置页 data-patch 控件应为 35 个（源码里第 36 处只是注释）"
+        );
+        for key in keys {
+            let kc = CONFIG_KEY_CHANNELS
+                .iter()
+                .find(|kc| kc.key == key)
+                .unwrap_or_else(|| panic!("控件 {key} 没有登记生效通道"));
+            assert_ne!(
+                kc.channel,
+                ApplyChannel::PersistedOnly,
+                "控件 {key} 标成「仅持久化」= 用户改了看不出反应"
+            );
+        }
     }
 }
