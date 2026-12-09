@@ -393,6 +393,97 @@ test('视觉：禁用态说明 + 键盘焦点环 + 滚动条', () => {
   assert.ok(CSS.includes('::-webkit-scrollbar'), '滚动条必须跟随主题变量');
 });
 
+// ---------- 控件状态统一（refactor/control-states） ----------
+
+/** 最小假控件：够 applyControlStates 用（disabled/aria/title/属性）。 */
+function fakeEl(attrs = {}) {
+  const map = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+  const el = {
+    disabled: false,
+    dataset: {},
+    getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+    setAttribute: (k, v) => { map.set(k, String(v)); },
+    removeAttribute: (k) => { map.delete(k); },
+    querySelectorAll: () => [],
+  };
+  // 真实 DOM 里 title 属性与 title 属性是同一份数据；假对象也要这样，
+  // 否则 removeAttribute('title') 之后 el.title 还留着旧值，测不出「原因提示消失」。
+  Object.defineProperty(el, 'title', {
+    get: () => map.get('title') || '',
+    set: (v) => { map.set('title', String(v)); },
+  });
+  return el;
+}
+
+function fakeControlDom(controls, site) {
+  return {
+    querySelectorAll: (sel) => (sel === '[data-patch]' ? controls : []),
+    getElementById: (id) => (id === 'siteToggle' ? site : null),
+  };
+}
+
+test('控件状态：派生禁用由 applyControlStates 统一落地', () => {
+  const cfg = {
+    shell: { nasUrl: 'https://192.168.1.10:5666', homeUrl: 'https://fnos.net/' },
+    mods: { enabledOrigins: [] },
+  };
+  assert.deepEqual(page.siteToggleState(cfg, 'https://fnos.net', false),
+    { disabled: true, reason: '由「桌面地址 / 官网入口」自带放行，无需开关' });
+  assert.deepEqual(page.siteToggleState(cfg, 'https://app.example.com', false),
+    { disabled: false, reason: '' });
+  const control = fakeEl({ 'data-patch': 'mods.brandColor', 'data-kind': 'switch' });
+  const site = fakeEl();
+  page.state.config = cfg;
+  page.state.siteOrigin = 'https://fnos.net';
+  page.state.configError = false;
+  page.applyControlStates(fakeControlDom([control], site));
+  assert.equal(site.disabled, true, '强制放行的站点开关必须禁用');
+  assert.equal(site.getAttribute('aria-disabled'), 'true');
+  assert.equal(site.title, '由「桌面地址 / 官网入口」自带放行，无需开关');
+  assert.equal(control.disabled, false, '没有派生规则的键必须可用');
+  assert.equal(control.getAttribute('aria-disabled'), null);
+});
+
+test('控件状态：configError 优先于派生原因', () => {
+  const cfg = { shell: { nasUrl: '', homeUrl: 'https://fnos.net/' }, mods: {} };
+  assert.deepEqual(page.controlStateFor('mods.brandColor', cfg, true),
+    { disabled: true, reason: page.CONFIG_DISABLED_REASON });
+  const control = fakeEl({ 'data-patch': 'mods.brandColor', 'data-kind': 'switch' });
+  const site = fakeEl();
+  page.state.config = cfg;
+  page.state.siteOrigin = 'https://fnos.net';
+  page.state.configError = true;
+  page.applyControlStates(fakeControlDom([control], site));
+  assert.equal(control.disabled, true);
+  assert.equal(control.getAttribute('aria-disabled'), 'true');
+  assert.equal(control.title, page.CONFIG_DISABLED_REASON);
+  assert.equal(site.disabled, true);
+  assert.equal(site.title, page.CONFIG_DISABLED_REASON, '错误态原因必须压过派生的「无需开关」');
+});
+
+test('控件状态：点一次「重试读取」后派生禁用仍然成立', () => {
+  const cfg = { shell: { nasUrl: '', homeUrl: 'https://fnos.net/' }, mods: {} };
+  const control = fakeEl({ 'data-patch': 'mods.brandColor', 'data-kind': 'switch' });
+  const site = fakeEl();
+  const dom = fakeControlDom([control], site);
+  page.state.config = cfg;
+  page.state.siteOrigin = 'https://fnos.net';
+  page.state.configError = true;
+  page.applyControlStates(dom);
+  assert.equal(control.disabled, true);
+  // 模拟「重试读取配置」成功：错误态解除后重算（setConfigAvailable 的内部行为）
+  page.state.configError = false;
+  page.applyControlStates(dom);
+  assert.equal(control.disabled, false, '错误态解除后普通控件恢复');
+  assert.equal(site.disabled, true, '强制放行的站点开关仍不可用（不能一律 disabled=false）');
+  assert.equal(site.getAttribute('aria-disabled'), 'true');
+  // 结构锁：渲染与恢复路径都必须走同一个函数，而不是各写一份 disabled 开关
+  const restore = (PAGE.match(/export function setConfigAvailable[\s\S]*?\n\}/) || [''])[0];
+  assert.ok(restore.includes('applyControlStates'), '读取成功路径必须重算状态');
+  assert.ok(!restore.includes('disabled = false'), '恢复路径不得再逐个 disabled=false');
+  assert.ok(/export function renderConfig[\s\S]*?applyControlStates\(/.test(PAGE), '渲染路径也要重算');
+});
+
 // ---------- 首次引导：自签证书分支（局域网直连用户「填完地址进不去就弃用」的失败点） ----------
 
 /** 只实现提示路径用到的最小 DOM：getElementById + classList + hidden/textContent。 */
