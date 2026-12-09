@@ -4891,7 +4891,7 @@ pub fn set_local_store(
 ///（`inject/shim.js::requestAppItems`，它只在页面加载时启动一轮有限重试）。设置窗开得比
 /// 那一轮晚就永远拿不到列表，用户会一直看到「未读取到应用，先打开启动台再试」——一句
 /// 无法兑现的话。这条命令把「再问一次」变成可能：设置窗先读已有的上报槽位，槽位是空的
-/// 才调它，然后在一个**有界**的窗口内轮询（`ui/settings/app.js::answerAppItems`）。
+/// 才调它，然后在一个**有界**的窗口内轮询（`ui/settings/settings-page.js::loadIconItems`）。
 ///
 /// 安全性：**无参数**——不接受任何脚本文本，因此它不是注入面（eval 的是本壳自己注入的
 /// 那一行固定代码），也只授设置窗、并在 `remote-deny.json` 里显式 deny。
@@ -5629,10 +5629,11 @@ mod tests {
     ///
     /// 设置窗「显示值 = 生效值」的不变式就靠「Rust 已归一化、JS 不再夹一次」成立，
     /// 所以这里把 Rust 的实际输出钉住。T14b fix round 1 之前 JS 侧还有一份镜像夹取
-    /// （`normalize.js::clampLightness`）并被 tests/settings.test.mjs 直接断言；那份镜像与
+    /// （`normalize.js::clampLightness`，该文件已删）并被当时的设置窗测试直接断言；那份镜像与
     /// 整个 `normalizeMods` 一起**已按评审意见删除**（设置窗不再有任何 mods 归一化），
     /// 不变式现在只由「JS 原样采纳 IPC 回包」+「Rust 是唯一的归一化实现」两条支撑，
-    /// 回归锁在 tests/settings.test.mjs 的 A 组（含源码级断言：app.js 不得引用 normalize.js）。
+    /// 回归锁在 tests/settings-page.test.mjs（「上游设置窗口已退役」一条：断言 app.js /
+    /// chrome-shim.js / normalize.js 已删除、设置页不得再引用它们）。
     #[test]
     fn brand_color_clamp_of_the_finding_a_input() {
         assert_eq!(
