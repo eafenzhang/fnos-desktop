@@ -5339,6 +5339,119 @@ pub fn save_window_geom<R: Runtime>(app: &AppHandle<R>) {
 mod tests {
     use super::*;
 
+    /// 从源码里截一个顶层 `fn` 的完整定义（签名 + 函数体，到独占一行的 `}` 为止）。
+    ///
+    /// 源码级断言原先用「起点 + 固定字节数」（`&src[at..at + 600]`），有两个坑：
+    /// 起点 `at` 会随换行风格漂移（同一份文件 LF 检出比 CRLF 少约 2.2 KiB），
+    /// 而固定字节数又会正好切在多字节汉字中间——那是 `str` 切片 panic，不是断言失败
+    /// （GitHub 导出的源码、任何 LF 检出的 CI 都会红）。按整行取边界后，两端都落在
+    /// 换行符上，与换行风格、多字节字符都无关，而且覆盖的是被测函数的**全部**代码，
+    /// 不会因为函数变长而悄悄漏掉后面的分支。
+    fn source_fn<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("源码里必须存在被测函数：{signature}"));
+        let mut end = start;
+        for line in src[start..].split_inclusive('\n') {
+            end += line.len();
+            // 独占一行的 `}` = 顶层函数结束（嵌套块的 `}` 都有缩进）。
+            if line.trim_end() == "}" {
+                return &src[start..end];
+            }
+        }
+        panic!("被测函数没有独占一行的 }} 收尾：{signature}");
+    }
+
+    /// 从 `src[start]` 起取不超过 `max_len` 字节的前缀，截断点退到字符边界。
+    ///
+    /// 给注入脚本这类「没有 Rust 函数边界可依」的文本用：`&s[a..a + N]` 的结束位置
+    /// 可能落在多字节汉字中间而 panic（`inject/*.js` 里有大量中文注释）。这里只把
+    /// 结束点退几个字节，覆盖范围与原写法一致。
+    fn byte_budget(src: &str, start: usize, max_len: usize) -> &str {
+        // 起点也可能落在多字节字符中间（调用方传了任意 offset）——先退到边界，
+        // 才能保证「任意 (start, max_len) 都不 panic」，而不只是结束点安全。
+        let mut start = start.min(src.len());
+        while start > 0 && !src.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = start.saturating_add(max_len).min(src.len());
+        while end > start && !src.is_char_boundary(end) {
+            end -= 1;
+        }
+        &src[start..end]
+    }
+
+    /// `byte_budget` 是对**任意** `(start, max_len)` 全定义的函数：起点/结束点落在多字节
+    /// 汉字中间都不 panic，结果恒为原串前缀且不超预算。旧的 `&src[a..a + 600]` 正是在这里
+    /// panic 的（`end byte index … is not a char boundary`），而它是测试失败，不是断言失败。
+    #[test]
+    fn byte_budget_is_char_safe_at_every_offset() {
+        // 汉字 3 字节、破折号 3 字节、emoji 4 字节，长度故意不是 3/4 的整数倍。
+        let src = "前缀：飞牛 fnOS 标签页——FNOSKEY 只认激活标签，后台标签不得代劳 🚀 尾巴";
+        assert!(src.len() > 90, "样本要够长，窗口右端才真的能落到多字节字符里");
+        let mut checked = 0usize;
+        for start in 0..=src.len() + 4 {
+            // 起点退到边界后的位置：结果必须是从这里开始的前缀（否则就是跳字了）。
+            let floor = (0..=start.min(src.len()))
+                .rev()
+                .find(|i| src.is_char_boundary(*i))
+                .expect("0 总是字符边界");
+            for max_len in [0usize, 1, 2, 3, 4, 5, 7, 11, 600] {
+                let got = byte_budget(src, start, max_len);
+                assert!(
+                    src[floor..].starts_with(got),
+                    "结果必须是原串从起点开始的前缀：start={start} floor={floor} \
+                     max_len={max_len} got={got:?}"
+                );
+                assert!(
+                    got.len() <= max_len,
+                    "不得超过预算：start={start} max_len={max_len} len={}",
+                    got.len()
+                );
+                // 退到字符边界最多只让掉 3 字节（最长 UTF-8 字符 4 字节），
+                // 所以覆盖范围与原写法一致，不能靠「大幅缩短窗口」蒙过断言。
+                let budget = max_len.min(src.len() - floor);
+                assert!(
+                    got.len() + 3 >= budget,
+                    "退边界让掉的字节数异常：start={start} max_len={max_len} \
+                     len={} budget={budget}",
+                    got.len()
+                );
+                // 预算充足时必须取到整段（与原写法同覆盖）
+                if max_len >= src.len() - floor {
+                    assert_eq!(got, &src[floor..], "预算充足时必须取到整段（与原写法同覆盖）");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 500, "遍历组合数不足：{checked}");
+    }
+
+    /// 同一份源码在 LF / CRLF 两种检出下必须取到**同一个函数体**：本地是 LF、GitHub
+    /// 导出的是 CRLF，`source_fn` 两端都落在换行符上，所以换行风格不能改变取出的内容。
+    #[test]
+    fn source_fn_matches_across_lf_and_crlf() {
+        // 内联构造，不依赖工作区换行风格；含缩进的嵌套 `}`，专门验证不会被当成函数收尾。
+        let body = "fn demo_guarded(x: u32) -> u32 {\n    if x > 0 {\n        return x;\n    }\n    x + 1\n}\n";
+        let lf = format!("// 前置注释：飞牛\n{body}// 后置注释\nfn next() {{}}\n");
+        let crlf = lf.replace('\n', "\r\n");
+        let from_lf = source_fn(&lf, "fn demo_guarded");
+        let from_crlf = source_fn(&crlf, "fn demo_guarded");
+        assert_eq!(
+            from_lf.replace("\r\n", "\n"),
+            from_crlf.replace("\r\n", "\n"),
+            "LF 与 CRLF 必须取到同一段函数体"
+        );
+        assert_eq!(from_lf, body, "必须从签名行取到独占一行的 }}，含整个嵌套块");
+        assert!(from_crlf.ends_with("}\r\n"), "CRLF 文本的收尾必须带 \\r\\n 一起截到");
+        assert!(
+            from_crlf.contains("if x > 0 {") && from_crlf.contains("    x + 1"),
+            "CRLF 下也要覆盖嵌套块与收尾表达式"
+        );
+        assert!(!from_crlf.contains("fn next()"), "不能一路跨到下一个函数");
+        assert!(!from_crlf.contains("前置注释") && !from_crlf.contains("后置注释"), "不能多截注释");
+    }
+
     /// P0-3：标签页快捷键的邻居计算必须环绕，且单标签/异常态不做事。
     #[test]
     fn neighbor_tab_wraps_and_is_inert_with_a_single_tab() {
@@ -6366,13 +6479,13 @@ mod tests {
         let gate = shim
             .find("function askForAppItemsNow(force)")
             .expect("askForAppItemsNow 必须带 force 参数");
-        let gate_body = &shim[gate..gate + 300];
+        let gate_body = byte_budget(shim, gate, 300);
         assert!(
             gate_body.contains("if (!force && !perfectIconConfigured()) return false;"),
             "「已配置」门只在自动路径生效（force = 设置窗明确来要）"
         );
         let hook = shim.find("W.__FNOS_REQUEST_APP_ITEMS__ = function").expect("钩子存在");
-        let hook_body = &shim[hook..hook + 320];
+        let hook_body = byte_budget(shim, hook, 320);
         assert!(
             hook_body.contains("askForAppItemsNow(true)"),
             "手动钩子必须 force 上报（死锁修复）"
@@ -6391,18 +6504,9 @@ mod tests {
         let src = include_str!("commands.rs");
         // 锚点必须是**定义**而不是任意引用：`find("…")` 会命中这条测试自己的断言字符串
         // （它就在同一份源码里），于是区间变成「测试内部的一小段」，断言永远为真。
-        // 用函数定义的头 + 到下一个顶层 `}` 的区间来锁真正的判据。
-        let start = src
-            .find("fn payload_changed(prev: &Config, next: &Config) -> bool {")
-            .expect("判据函数 payload_changed 必须存在");
-        // 函数体的结束：从 `fn payload_changed` 往后找第一个「独占一行的 `}`」。
-        // 必须同时兼容 LF / CRLF（源码在 Windows 上是 CRLF，而 `include_str!` 保留原样）。
-        let end = src[start..]
-            .find("\n}\n")
-            .or_else(|| src[start..].find("\r\n}\r\n"))
-            .map(|i| start + i)
-            .expect("判据函数的函数体必须以独占一行的 } 结束");
-        let predicate = &src[start..end];
+        // 用函数定义的头 + 到下一个顶层 `}` 的区间来锁真正的判据（见 [`source_fn`]：
+        // 按整行取，LF / CRLF 检出都成立）。
+        let predicate = source_fn(src, "fn payload_changed(prev: &Config, next: &Config) -> bool {");
         assert!(
             predicate.contains("next.shell.inject_enabled"),
             "取到的区间必须真的是判据函数体（锚点失效会让这条断言变成空转）：{predicate}"
@@ -6992,8 +7096,7 @@ mod tests {
             "标签页必须按 origin 选择注入档位（第三方标签不得拿完整 mods/dock/windowpos 载荷）"
         );
         // 分档函数本身：同源 → 缓存过的完整脚本；第三方 → 只含 keys 的核心脚本
-        let tier_at = src.find("fn init_script_for_tab").expect("分档函数必须存在");
-        let tier = &src[tier_at..tier_at + 600];
+        let tier = source_fn(src, "fn init_script_for_tab");
         assert!(tier.contains("is_desktop_or_auth_page"));
         assert!(tier.contains("same_origin(&desktop, url)"));
         assert!(tier.contains("init_script_cached(app, cfg)"));
@@ -7029,8 +7132,7 @@ mod tests {
             include_str!("../build.rs").contains("\"set_fullscreen\""),
             "build.rs 命令清单缺少：set_fullscreen"
         );
-        let fullscreen_at = src.find("pub fn set_fullscreen").expect("set_fullscreen 必须存在");
-        let fullscreen_body = &src[fullscreen_at..fullscreen_at + 1600];
+        let fullscreen_body = source_fn(src, "pub fn set_fullscreen");
         assert!(
             fullscreen_body.contains("enter_fullscreen(&app, &window)")
                 && fullscreen_body.contains("exit_fullscreen(&app, &window)"),
@@ -7062,10 +7164,7 @@ mod tests {
             "任务栏必须支持副屏，并能从强杀后的 marker 恢复"
         );
         // fnOS 主页标签不可关闭（关了就没有「回桌面」的地方）
-        let close_at = src
-            .find("fn close_tab_inner<R: Runtime>")
-            .expect("close_tab_inner 必须存在");
-        let close_body = &src[close_at..close_at + 1200];
+        let close_body = source_fn(src, "fn close_tab_inner<R: Runtime>");
         assert!(
             close_body.contains("if label == MAIN_WINDOW"),
             "关闭实现必须拒绝关闭 fnOS 主页标签"
@@ -7291,7 +7390,10 @@ mod tests {
         let key_at = src
             .find("if let Some(action) = title.strip_prefix(KEY_TITLE_PREFIX)")
             .expect("FNOSKEY 分支必须存在");
-        let key_branch = &src[key_at..src.len().min(key_at + 600)];
+        // 固定 600 字节窗口只能按**字符边界**收口：`&src[key_at..key_at + 600]` 的结束点
+        // 一旦落在多字节汉字中间就是 `str` 切片 panic（不是断言失败），key_at 之前的任何
+        // 编辑（换行风格、加一行注释）都可能把它重新推到字中间。窗口内容不变，只退边界。
+        let key_branch = byte_budget(src, key_at, 600);
         assert!(
             key_branch.contains("tabs.lock().unwrap().active == webview.label()")
                 && key_branch.contains("if is_active"),
