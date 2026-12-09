@@ -141,6 +141,15 @@
             <button class="btn" id="nasUrlTest" type="button">测试连接</button>
           </div>
         </div>
+        <!-- 连接测试结果：常驻四阶段面板（不自动消失；下一次测试覆盖）。 -->
+        <div class="conn-panel" data-conn-panel hidden aria-live="polite">
+          <div class="conn-head"><span class="conn-title">连接测试</span><span class="conn-latency" data-conn-latency></span></div>
+          <div class="conn-stage" data-stage="dns"><span class="conn-name">DNS</span><span class="conn-state" data-conn-state></span><span class="conn-note" data-conn-note></span></div>
+          <div class="conn-stage" data-stage="tcp"><span class="conn-name">TCP</span><span class="conn-state" data-conn-state></span><span class="conn-note" data-conn-note></span></div>
+          <div class="conn-stage" data-stage="tls"><span class="conn-name">TLS</span><span class="conn-state" data-conn-state></span><span class="conn-note" data-conn-note></span></div>
+          <div class="conn-stage" data-stage="http"><span class="conn-name">HTTP</span><span class="conn-state" data-conn-state></span><span class="conn-note" data-conn-note></span></div>
+          <p class="conn-message" data-conn-message></p>
+        </div>
         <div class="row" id="certRow">
           <div class="row-main">
             <div class="row-title">忽略 HTTPS 证书错误</div>
@@ -566,6 +575,14 @@
     <input id="welcomeNasUrl" class="input text" type="text" spellcheck="false"
            placeholder="https://192.168.1.10:5666 或 https://xxx.fnos.net">
     <p class="welcome-hint">只接受 http(s) 地址；保存后主窗口会切到该地址。自签证书的局域网 NAS 可稍后打开「忽略 HTTPS 证书错误」。</p>
+    <div class="conn-panel" data-conn-panel hidden aria-live="polite">
+      <div class="conn-head"><span class="conn-title">连接测试</span><span class="conn-latency" data-conn-latency></span></div>
+      <div class="conn-stage" data-stage="dns"><span class="conn-name">DNS</span><span class="conn-state" data-conn-state></span><span class="conn-note" data-conn-note></span></div>
+      <div class="conn-stage" data-stage="tcp"><span class="conn-name">TCP</span><span class="conn-state" data-conn-state></span><span class="conn-note" data-conn-note></span></div>
+      <div class="conn-stage" data-stage="tls"><span class="conn-name">TLS</span><span class="conn-state" data-conn-state></span><span class="conn-note" data-conn-note></span></div>
+      <div class="conn-stage" data-stage="http"><span class="conn-name">HTTP</span><span class="conn-state" data-conn-state></span><span class="conn-note" data-conn-note></span></div>
+      <p class="conn-message" data-conn-message></p>
+    </div>
     <div class="welcome-actions">
       <button class="btn" id="welcomePortal">使用 FN Connect 门户</button>
       <button class="btn" id="welcomeTest">测试连接</button>

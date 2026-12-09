@@ -1706,7 +1706,80 @@ export async function finishWelcomeSave(url, res, deps = {}) {
   return { ok: true, reloadFailed: false, hintShown };
 }
 
-/** 连接测试的共用按钮状态与结果提示。 */
+// ---------- 通用：连接测试四阶段 ----------
+
+/** 四阶段顺序（DNS → TCP → TLS → HTTP），与 Rust `test_connection` 的 stage 对应。 */
+export const CONN_STAGES = [
+  { key: 'dns', label: 'DNS' },
+  { key: 'tcp', label: 'TCP' },
+  { key: 'tls', label: 'TLS' },
+  { key: 'http', label: 'HTTP' },
+];
+
+/** 四态文案：通过 / 通过（隐含）/ 失败 / 未执行。 */
+export const CONN_STATE_LABELS = {
+  pass: '通过',
+  implied: '通过（隐含）',
+  fail: '失败',
+  skipped: '未执行',
+};
+
+/** 失败阶段 → 下一步该做什么。 */
+export const CONN_NEXT_STEPS = {
+  dns: '检查地址拼写，以及 DNS 是否可达',
+  tcp: '确认端口开放、未被防火墙拦截',
+  tls: '自签证书：在「通用」打开「忽略 HTTPS 证书错误」后重启再试',
+  http: '检查反向代理与服务器返回的状态码',
+};
+
+/**
+ * 把 `test_connection` 的单字段 `stage` 展开成四行状态（纯函数，不碰 DOM）。
+ *
+ * 真实数据只有「失败发生在哪一阶段」+ 总耗时 `latency_ms`，所以：
+ * - 失败之前的阶段标「通过（隐含）」——没有单独探测，但能进到下一阶段说明它成立；
+ * - 失败之后的阶段标「未执行」；
+ * - `timeout` / `curl`（无法归因）时四行都标「未执行」并保留原始 message，
+ *   不猜是哪一阶段挂的，也不编造分阶段耗时。
+ */
+export function connectionStages(result) {
+  const r = result && typeof result === 'object' ? result : {};
+  if (r.ok === true) {
+    return CONN_STAGES.map((s) => ({ key: s.key, label: s.label, state: 'pass', note: '' }));
+  }
+  const failAt = CONN_STAGES.findIndex((s) => s.key === r.stage);
+  return CONN_STAGES.map((s, i) => {
+    if (failAt < 0) return { key: s.key, label: s.label, state: 'skipped', note: '未执行' };
+    if (i < failAt) return { key: s.key, label: s.label, state: 'implied', note: '未单独探测' };
+    if (i === failAt) return { key: s.key, label: s.label, state: 'fail', note: CONN_NEXT_STEPS[s.key] || '' };
+    return { key: s.key, label: s.label, state: 'skipped', note: '未执行' };
+  });
+}
+
+/** 把结果画进所有 `[data-conn-panel]`（「通用」页与欢迎层各一份，样式一致）。 */
+export function renderConnectionTest(result, doc = dom()) {
+  if (!doc) return;
+  const r = result && typeof result === 'object' ? result : {};
+  const rows = connectionStages(r);
+  for (const panel of doc.querySelectorAll('[data-conn-panel]')) {
+    panel.hidden = false;
+    const latency = panel.querySelector('[data-conn-latency]');
+    if (latency) latency.textContent = typeof r.latencyMs === 'number' ? `总耗时 ${r.latencyMs} ms` : '总耗时 —';
+    for (const row of rows) {
+      const el = panel.querySelector(`[data-stage="${row.key}"]`);
+      if (!el) continue;
+      el.classList.remove('is-pass', 'is-implied', 'is-fail', 'is-skipped');
+      el.classList.add(`is-${row.state}`);
+      const state = el.querySelector('[data-conn-state]');
+      if (state) state.textContent = CONN_STATE_LABELS[row.state];
+      const note = el.querySelector('[data-conn-note]');
+      if (note) note.textContent = row.note;
+    }
+    const msg = panel.querySelector('[data-conn-message]');
+    if (msg) msg.textContent = r.message || (r.ok === true ? '' : '连接失败');
+  }
+}
+
+/** 连接测试的共用按钮状态与结果提示（结果写进常驻面板，不再用 3 秒 toast）。 */
 async function runConnectionTest(button, rawUrl) {
   const url = String(rawUrl || '').trim();
   if (!url) {
@@ -1720,13 +1793,9 @@ async function runConnectionTest(button, rawUrl) {
   }
   try {
     const res = await api.testConnection(url);
-    if (res && res.ok) {
-      notice(`连接成功：${res.message}（${res.latencyMs} ms）`);
-    } else {
-      notice(`连接失败（${(res && res.stage) || '未知'}）：${(res && res.message) || '未知错误'}`, true);
-    }
+    renderConnectionTest(res);
   } catch (e) {
-    notice(`测试失败：${(e && e.message) || e}`, true);
+    renderConnectionTest({ ok: false, stage: 'error', message: `测试失败：${(e && e.message) || e}` });
   } finally {
     if (button) {
       button.disabled = false;
