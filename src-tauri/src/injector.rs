@@ -1399,7 +1399,10 @@ mod tests {
                 .unwrap_or_else(|| {
                     panic!(
                         "{key} 必须是 PNG data URL：{}",
-                        &value[..40.min(value.len())]
+                        // 配置里可能塞进中文（如手改 config.json）：按字节切会在多字节字符
+                        // 中间 panic——那会在**断言失败的路径上**再炸一次，把真实原因盖掉。
+                        // 用同款字符边界切片：最多少显示几个字节，绝不 panic。
+                        window(value, 0, 40)
                     )
                 });
             assert_eq!(
