@@ -757,3 +757,191 @@ test('F-C：只显示总耗时，不伪造分阶段耗时；面板节点齐备',
   assert.ok(PAGE.includes('renderConnectionTest'), '测试连接必须把结果画进面板');
   assert.ok(!PAGE.includes('连接成功：${res.message}'), '旧的 3 秒 toast 必须删掉');
 });
+
+// ---------- 生效通道（FE-3）：KEY_CHANNELS 镜像表 + 行内提示 ----------
+
+/**
+ * 契约 §2 的 47 行（docs/product/配置生效通道-2026-12-09.md），逐键抄写；
+ * 这张期望表是前端镜像的对照物，`page.KEY_CHANNELS` 必须与它逐键一致。
+ */
+const EXPECTED_CHANNELS = {
+  'schemaVersion': 'persisted',
+  'mods.enabledOrigins': 'reload',
+  'mods.autoEnableSuspectedFnOS': 'next-document',
+  'mods.basePresetEnabled': 'now',
+  'mods.windowAnimationBlurEnabled': 'now',
+  'mods.titlebarStyle': 'now',
+  'mods.launchpadStyle': 'now',
+  'mods.desktopIconLayoutEnabled': 'now',
+  'mods.desktopIconLayoutMode': 'now',
+  'mods.desktopIconPerColumn': 'now',
+  'mods.desktopIconPerColumnEnabled': 'persisted',
+  'mods.launchpadIconScaleEnabled': 'reload',
+  'mods.launchpadIconScaleSelectedKeys': 'now',
+  'mods.launchpadIconMaskOnlyKeys': 'now',
+  'mods.launchpadIconRedrawKeys': 'now',
+  'mods.launchpadIconRedrawMap': 'now',
+  'mods.brandColor': 'now',
+  'mods.fontOverrideEnabled': 'now',
+  'mods.fontFamily': 'now',
+  'mods.fontMonospaceFamily': 'now',
+  'mods.fontWeight': 'now',
+  'mods.fontFeatureSettings': 'now',
+  'mods.fontFaceName': 'now',
+  'mods.fontUrl': 'now',
+  'mods.customCodeEnabled': 'now',
+  'mods.lockscreenDefaultUsername': 'now',
+  'local.customCssCode': 'now',
+  'local.customJsCode': 'now',
+  'local.loginWallpaperFileName': 'reload',
+  'shell.homeUrl': 'reload',
+  'shell.nasUrl': 'reload',
+  'shell.nasProfiles': 'persisted',
+  'shell.injectEnabled': 'reload',
+  'shell.closeToTray': 'now',
+  'shell.dockAutoHide': 'now',
+  'shell.keepAliveMinutes': 'now',
+  'shell.updateMirrorPrefix': 'now',
+  'shell.updateProxy': 'now',
+  'shell.ignoreCertificateErrors': 'restart',
+  'shell.webviewProxy': 'restart',
+  'shell.restoreTabs': 'next-launch',
+  'shell.alwaysOnTop': 'now',
+  'shell.startMinimized': 'next-launch',
+  'shell.globalHotkeyEnabled': 'restart',
+  'shell.autoCheckUpdates': 'next-launch',
+  'shell.autoStart': 'next-launch',
+  'shell.window': 'persisted',
+};
+
+test('生效通道：KEY_CHANNELS 覆盖契约 47 键，逐键一致', () => {
+  assert.equal(Object.keys(page.KEY_CHANNELS).length, 47, '必须登记 47 个键');
+  assert.deepEqual(page.KEY_CHANNELS, EXPECTED_CHANNELS, '镜像表必须与契约 §2 逐键一致');
+  const counts = {};
+  for (const ch of Object.values(EXPECTED_CHANNELS)) counts[ch] = (counts[ch] || 0) + 1;
+  assert.deepEqual(counts, {
+    now: 29, reload: 6, restart: 3, 'next-launch': 4, 'next-document': 1, persisted: 4,
+  }, '通道计数必须与契约 §2 一致');
+});
+
+test('生效通道：五类各取真实键，文案与按钮符合契约 §5', () => {
+  assert.deepEqual(page.channelHint('shell.dockAutoHide'), { text: '', restart: false }, '即时');
+  assert.deepEqual(page.channelHint('shell.homeUrl'), { text: '主窗口将重建', restart: false }, '重建');
+  assert.deepEqual(page.channelHint('shell.ignoreCertificateErrors'), { text: '需重启生效', restart: true }, '需重启');
+  assert.deepEqual(page.channelHint('shell.startMinimized'), { text: '下次启动生效', restart: false }, '下次启动');
+  assert.deepEqual(page.channelHint('mods.autoEnableSuspectedFnOS'), { text: '下次打开页面生效', restart: false }, '下次文档');
+  // 仅持久化：也不出徽标
+  assert.deepEqual(page.channelHint('shell.nasProfiles'), { text: '', restart: false }, '仅持久化');
+  // 未登记的新键：按最保守的 restart 处理，绝不谎称即时
+  assert.deepEqual(page.channelHint('shell.notInContractYet'), { text: '需重启生效', restart: true }, '兜底');
+});
+
+test('生效通道：now 不出徽标，「立即重启」只对 restart 出现', () => {
+  for (const [path, channel] of Object.entries(page.KEY_CHANNELS)) {
+    const hint = page.channelHint(path);
+    assert.equal(hint.restart, channel === 'restart', `${path} 的按钮与通道不符`);
+    assert.equal(hint.text !== '', channel !== 'now' && channel !== 'persisted', `${path} 的徽标与通道不符`);
+  }
+  // 接线锁：commit 必须走表，restart 档才有按钮，按钮复用 restart_app
+  assert.ok(PAGE.includes('showChannelHint(path)'), 'commit 必须走通道提示');
+  assert.ok(PAGE.includes('hint.restart'), '按钮必须由表决定');
+  assert.ok(PAGE.includes("btn.textContent = '立即重启'"), 'restart 档必须有「立即重启」');
+  assert.ok(PAGE.includes('await api.restartApp()'), '「立即重启」必须复用 restart_app');
+  // 旧硬编码三元 if 必须删除（契约 L5：重启提示白名单只能有一条来源）
+  assert.ok(!PAGE.includes("path === 'shell.ignoreCertificateErrors'"), '证书键不得再硬编码');
+  assert.ok(!PAGE.includes("path === 'shell.globalHotkeyEnabled'"), '快捷键键不得再硬编码');
+  assert.ok(!PAGE.includes('重启程序后生效'), '旧 toast 文案必须被行内徽标取代');
+});
+
+test('生效通道：有控件的键必须登记且不是仅持久化', () => {
+  const keys = [...new Set([...HTML.matchAll(/data-patch="([^"]+)"/g)].map((m) => m[1]))];
+  assert.equal(keys.length, 35, 'data-patch 应仍是 35 个键');
+  for (const key of keys) {
+    assert.ok(page.KEY_CHANNELS[key], `${key} 有控件但没登记通道`);
+    assert.notEqual(page.KEY_CHANNELS[key], 'persisted', `${key} 有控件却是仅持久化`);
+  }
+});
+
+// ---------- F-A：每列图标数跟随布局模式 ----------
+
+test('F-A：每列图标数只对固定模式有意义（纯规则）', () => {
+  const adaptive = { mods: { desktopIconLayoutEnabled: true, desktopIconLayoutMode: 'adaptive' } };
+  const fixed = { mods: { desktopIconLayoutEnabled: true, desktopIconLayoutMode: 'fixed' } };
+  const off = { mods: { desktopIconLayoutEnabled: false, desktopIconLayoutMode: 'fixed' } };
+  assert.equal(page.derivedControlReason('mods.desktopIconPerColumn', adaptive), '仅固定模式生效');
+  assert.equal(page.derivedControlReason('mods.desktopIconPerColumn', fixed), '');
+  assert.equal(page.derivedControlReason('mods.desktopIconPerColumn', off), '桌面图标布局已关闭，仅固定模式生效');
+  assert.equal(page.derivedControlReason('mods.titlebarStyle', adaptive), '', '别的键不受影响');
+});
+
+test('F-A：自适应模式禁用、切到固定模式立即可用（内容不清空）', () => {
+  const input = fakeEl({ 'data-patch': 'mods.desktopIconPerColumn', 'data-kind': 'number' });
+  const dom = fakeControlDom([input], fakeEl());
+  page.state.configError = false;
+  page.state.siteOrigin = null;
+  page.state.config = { mods: { desktopIconLayoutEnabled: true, desktopIconLayoutMode: 'adaptive' } };
+  page.applyControlStates(dom);
+  assert.equal(input.disabled, true, '自适应模式下必须禁用');
+  assert.equal(input.getAttribute('aria-disabled'), 'true');
+  assert.equal(input.title, '仅固定模式生效');
+  page.state.config = { mods: { desktopIconLayoutEnabled: true, desktopIconLayoutMode: 'fixed' } };
+  page.applyControlStates(dom);
+  assert.equal(input.disabled, false, '切到固定模式后立即可用');
+  assert.equal(input.getAttribute('aria-disabled'), null);
+  assert.equal(input.title, '', '原因提示要跟着消失');
+  page.state.config = { mods: { desktopIconLayoutEnabled: false, desktopIconLayoutMode: 'fixed' } };
+  page.applyControlStates(dom);
+  assert.equal(input.disabled, true, '布局总开关关掉时同样禁用');
+});
+
+test('F-A：说明文案写清「仅固定模式生效」且不静态写死 disabled', () => {
+  assert.ok(HTML.includes('仅「固定」布局模式生效'), '行内说明必须写清可见条件');
+  assert.ok(!/data-patch="mods\.desktopIconPerColumn"[^>]*\sdisabled/.test(HTML), '禁用态必须由 JS 推导，不能写死在 HTML');
+  assert.ok(HTML.includes('id="settingsSearch"'), '页面结构未变');
+});
+
+// ---------- F-B：自定义代码随总开关联动 ----------
+
+test('F-B：总开关关闭时两条文本框禁用且内容保留', () => {
+  const off = { mods: { customCodeEnabled: false } };
+  const on = { mods: { customCodeEnabled: true } };
+  assert.equal(page.derivedControlReason('local.customCssCode', off), '需先打开上方「自定义代码」');
+  assert.equal(page.derivedControlReason('local.customJsCode', off), '需先打开上方「自定义代码」');
+  assert.equal(page.derivedControlReason('local.customCssCode', on), '');
+  assert.equal(page.derivedControlReason('local.customJsCode', on), '');
+  assert.equal(page.derivedControlReason('mods.customCodeEnabled', off), '', '开关自己不能被禁用');
+
+  const css = fakeEl({ 'data-patch': 'local.customCssCode', 'data-kind': 'textarea' });
+  const js = fakeEl({ 'data-patch': 'local.customJsCode', 'data-kind': 'textarea' });
+  css.value = 'body{color:red}';
+  js.value = 'console.log(1)';
+  const dom = fakeControlDom([css, js], fakeEl());
+  page.state.config = off;
+  page.state.configError = false;
+  page.state.siteOrigin = null;
+  page.applyControlStates(dom);
+  assert.equal(css.disabled, true);
+  assert.equal(js.disabled, true);
+  assert.equal(css.getAttribute('aria-disabled'), 'true');
+  assert.equal(css.title, '需先打开上方「自定义代码」');
+  assert.equal(css.value, 'body{color:red}', '禁用不得清空 CSS 内容');
+  assert.equal(js.value, 'console.log(1)', '禁用不得清空 JS 内容');
+
+  page.state.config = on;
+  page.applyControlStates(dom);
+  assert.equal(css.disabled, false, '打开开关后立即可编辑');
+  assert.equal(js.disabled, false);
+  assert.equal(css.getAttribute('aria-disabled'), null);
+  assert.equal(css.title, '', '原因提示要消失');
+});
+
+test('F-B：写配置串行，先内容后开关', () => {
+  assert.ok(PAGE.includes('let commitChain = Promise.resolve()'), '写配置必须走串行队列');
+  assert.ok(PAGE.includes('commitChain.then(run, run)'), '前一条失败也要继续排下一条');
+  assert.ok(/async function commitOne\(path, value\)/.test(PAGE), '提交主体抽成 commitOne，队列只负责顺序');
+  // textarea 仍是 change（失焦）提交：点击开关前的 blur 会先入队，再排开关那一条
+  assert.ok(PAGE.includes("el.addEventListener('change'"), 'textarea 必须失焦提交');
+  // 说明文案写清可见条件
+  assert.ok(HTML.includes('需先打开上方「自定义代码」才能编辑'), '行内说明必须写清原因');
+  assert.ok(!/data-patch="local\.(customCssCode|customJsCode)"[^>]*\sdisabled/.test(HTML), '禁用态由 JS 推导，不能写死在 HTML');
+});
