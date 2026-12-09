@@ -40,6 +40,99 @@ export const SWATCHES = [
   '#0066ff', '#4d6bfe', '#3a3d45', '#e5484d', '#e05c9a', '#f5a524', '#22c55e',
 ];
 
+/**
+ * 配置键 → 生效通道（展示层镜像）。
+ *
+ * 唯一契约：`docs/product/配置生效通道-2026-12-09.md` §2 的 47 行，逐键照抄
+ * （**不要自己归纳、不要合并同义键**：提示是按控件算的，同通道也是不同键）。
+ * 后端最终以 Rust `CONFIG_KEY_CHANNELS` 为事实来源；跨语言锁在
+ * `tests/settings-page.test.mjs`（逐键比对 + 通道计数）。
+ *
+ * 值：即时 `now` ／ 重建 `reload` ／ 需重启 `restart` ／ 下次启动 `next-launch`
+ * ／ 下次文档 `next-document` ／ 仅持久化 `persisted`。
+ */
+export const KEY_CHANNELS = {
+  // 根段（1）
+  'schemaVersion': 'persisted',
+  // mods 段（25）
+  'mods.enabledOrigins': 'reload',
+  'mods.autoEnableSuspectedFnOS': 'next-document',
+  'mods.basePresetEnabled': 'now',
+  'mods.windowAnimationBlurEnabled': 'now',
+  'mods.titlebarStyle': 'now',
+  'mods.launchpadStyle': 'now',
+  'mods.desktopIconLayoutEnabled': 'now',
+  'mods.desktopIconLayoutMode': 'now',
+  'mods.desktopIconPerColumn': 'now',
+  'mods.desktopIconPerColumnEnabled': 'persisted',
+  'mods.launchpadIconScaleEnabled': 'reload',
+  'mods.launchpadIconScaleSelectedKeys': 'now',
+  'mods.launchpadIconMaskOnlyKeys': 'now',
+  'mods.launchpadIconRedrawKeys': 'now',
+  'mods.launchpadIconRedrawMap': 'now',
+  'mods.brandColor': 'now',
+  'mods.fontOverrideEnabled': 'now',
+  'mods.fontFamily': 'now',
+  'mods.fontMonospaceFamily': 'now',
+  'mods.fontWeight': 'now',
+  'mods.fontFeatureSettings': 'now',
+  'mods.fontFaceName': 'now',
+  'mods.fontUrl': 'now',
+  'mods.customCodeEnabled': 'now',
+  'mods.lockscreenDefaultUsername': 'now',
+  // local 段（3）
+  'local.customCssCode': 'now',
+  'local.customJsCode': 'now',
+  'local.loginWallpaperFileName': 'reload',
+  // shell 段（18）
+  'shell.homeUrl': 'reload',
+  'shell.nasUrl': 'reload',
+  'shell.nasProfiles': 'persisted',
+  'shell.injectEnabled': 'reload',
+  'shell.closeToTray': 'now',
+  'shell.dockAutoHide': 'now',
+  'shell.keepAliveMinutes': 'now',
+  'shell.updateMirrorPrefix': 'now',
+  'shell.updateProxy': 'now',
+  'shell.ignoreCertificateErrors': 'restart',
+  'shell.webviewProxy': 'restart',
+  'shell.restoreTabs': 'next-launch',
+  'shell.alwaysOnTop': 'now',
+  'shell.startMinimized': 'next-launch',
+  'shell.globalHotkeyEnabled': 'restart',
+  'shell.autoCheckUpdates': 'next-launch',
+  'shell.autoStart': 'next-launch',
+  'shell.window': 'persisted',
+};
+
+/**
+ * 通道 → 行内提示（契约 §5）。`now` / `persisted` 不出徽标；只有 `restart`
+ * 给「立即重启」按钮（`next-launch` / `next-document` 只给文案，不给按钮）。
+ */
+export const CHANNEL_HINTS = {
+  now: { text: '', restart: false },
+  persisted: { text: '', restart: false },
+  reload: { text: '主窗口将重建', restart: false },
+  restart: { text: '需重启生效', restart: true },
+  'next-launch': { text: '下次启动生效', restart: false },
+  'next-document': { text: '下次打开页面生效', restart: false },
+};
+
+/**
+ * 某个配置键保存成功后该显示的行内提示（纯函数）。
+ * 找不到通道时按**最保守**的 `restart` 处理（契约 §5.4：宁可多提示，不可谎称即时）。
+ */
+export function channelHint(path) {
+  const hint = CHANNEL_HINTS[KEY_CHANNELS[path]];
+  if (hint) return hint;
+  try {
+    console.warn(`[settings] 未登记的配置键通道：${path}，按需重启处理`);
+  } catch (e) {
+    // 没有 console 的环境（理论上的嵌入场景）不因此中断保存
+  }
+  return CHANNEL_HINTS.restart;
+}
+
 /** 上游扩展仓库（与 `updater::APP_REPO_SLUG` 同一组织下的界面美化资源）。 */
 export const UPSTREAM_REPO_URL = 'https://github.com/aurysian-yan/fnOS_UI_Mods';
 
@@ -587,6 +680,43 @@ async function refreshConfig() {
   }
 }
 
+/**
+ * 按通道在该控件所在行写行内提示（契约 §5）。徽标按控件懒创建、同一行复用；
+ * 只有 `restart` 档追加「立即重启」（复用既有的 `restart_app` 命令）。
+ */
+function showChannelHint(path) {
+  const doc = dom();
+  if (!doc) return;
+  const hint = channelHint(path);
+  if (!hint.text) return;
+  const control = doc.querySelector(`[data-patch="${path}"]`);
+  const row = control && typeof control.closest === 'function' ? control.closest('.row') : null;
+  const main = row && row.querySelector('.row-main');
+  if (!main) return;
+  let el = main.querySelector('.row-hint.channel');
+  if (!el) {
+    el = doc.createElement('p');
+    el.className = 'row-hint channel';
+    main.appendChild(el);
+  }
+  el.textContent = hint.text;
+  if (!hint.restart) return;
+  const btn = doc.createElement('button');
+  btn.type = 'button';
+  btn.className = 'link-btn';
+  btn.textContent = '立即重启';
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      await api.restartApp();
+    } catch (e) {
+      notice(`重启失败：${(e && e.message) || e}`, true);
+      btn.disabled = false;
+    }
+  });
+  el.appendChild(btn);
+}
+
 async function commit(path, value) {
   if (path === 'shell.webviewProxy' && !validWebviewProxy(value)) {
     notice('页面代理格式不正确：用 http://host:port 或 socks5://host:port（不含路径/账号密码）', true);
@@ -594,14 +724,8 @@ async function commit(path, value) {
     return false;
   }
   const ok = await commitPatch(patchFor(path, value));
-  // 证书 / 页面代理是进程级 WebView2 参数，只能在下次启动时生效。
-  if (ok && (
-    path === 'shell.ignoreCertificateErrors'
-    || path === 'shell.webviewProxy'
-    || path === 'shell.globalHotkeyEnabled'
-  )) {
-    notice('已保存，重启程序后生效');
-  }
+  // 生效提示统一走 KEY_CHANNELS（契约 §5）：原先硬编码的「证书 / 代理 / 快捷键 → 重启」三元 if 已删除。
+  if (ok) showChannelHint(path);
   return ok;
 }
 

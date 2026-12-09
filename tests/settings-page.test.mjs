@@ -757,3 +757,107 @@ test('F-C：只显示总耗时，不伪造分阶段耗时；面板节点齐备',
   assert.ok(PAGE.includes('renderConnectionTest'), '测试连接必须把结果画进面板');
   assert.ok(!PAGE.includes('连接成功：${res.message}'), '旧的 3 秒 toast 必须删掉');
 });
+
+// ---------- 生效通道（FE-3）：KEY_CHANNELS 镜像表 + 行内提示 ----------
+
+/**
+ * 契约 §2 的 47 行（docs/product/配置生效通道-2026-12-09.md），逐键抄写；
+ * 这张期望表是前端镜像的对照物，`page.KEY_CHANNELS` 必须与它逐键一致。
+ */
+const EXPECTED_CHANNELS = {
+  'schemaVersion': 'persisted',
+  'mods.enabledOrigins': 'reload',
+  'mods.autoEnableSuspectedFnOS': 'next-document',
+  'mods.basePresetEnabled': 'now',
+  'mods.windowAnimationBlurEnabled': 'now',
+  'mods.titlebarStyle': 'now',
+  'mods.launchpadStyle': 'now',
+  'mods.desktopIconLayoutEnabled': 'now',
+  'mods.desktopIconLayoutMode': 'now',
+  'mods.desktopIconPerColumn': 'now',
+  'mods.desktopIconPerColumnEnabled': 'persisted',
+  'mods.launchpadIconScaleEnabled': 'reload',
+  'mods.launchpadIconScaleSelectedKeys': 'now',
+  'mods.launchpadIconMaskOnlyKeys': 'now',
+  'mods.launchpadIconRedrawKeys': 'now',
+  'mods.launchpadIconRedrawMap': 'now',
+  'mods.brandColor': 'now',
+  'mods.fontOverrideEnabled': 'now',
+  'mods.fontFamily': 'now',
+  'mods.fontMonospaceFamily': 'now',
+  'mods.fontWeight': 'now',
+  'mods.fontFeatureSettings': 'now',
+  'mods.fontFaceName': 'now',
+  'mods.fontUrl': 'now',
+  'mods.customCodeEnabled': 'now',
+  'mods.lockscreenDefaultUsername': 'now',
+  'local.customCssCode': 'now',
+  'local.customJsCode': 'now',
+  'local.loginWallpaperFileName': 'reload',
+  'shell.homeUrl': 'reload',
+  'shell.nasUrl': 'reload',
+  'shell.nasProfiles': 'persisted',
+  'shell.injectEnabled': 'reload',
+  'shell.closeToTray': 'now',
+  'shell.dockAutoHide': 'now',
+  'shell.keepAliveMinutes': 'now',
+  'shell.updateMirrorPrefix': 'now',
+  'shell.updateProxy': 'now',
+  'shell.ignoreCertificateErrors': 'restart',
+  'shell.webviewProxy': 'restart',
+  'shell.restoreTabs': 'next-launch',
+  'shell.alwaysOnTop': 'now',
+  'shell.startMinimized': 'next-launch',
+  'shell.globalHotkeyEnabled': 'restart',
+  'shell.autoCheckUpdates': 'next-launch',
+  'shell.autoStart': 'next-launch',
+  'shell.window': 'persisted',
+};
+
+test('生效通道：KEY_CHANNELS 覆盖契约 47 键，逐键一致', () => {
+  assert.equal(Object.keys(page.KEY_CHANNELS).length, 47, '必须登记 47 个键');
+  assert.deepEqual(page.KEY_CHANNELS, EXPECTED_CHANNELS, '镜像表必须与契约 §2 逐键一致');
+  const counts = {};
+  for (const ch of Object.values(EXPECTED_CHANNELS)) counts[ch] = (counts[ch] || 0) + 1;
+  assert.deepEqual(counts, {
+    now: 29, reload: 6, restart: 3, 'next-launch': 4, 'next-document': 1, persisted: 4,
+  }, '通道计数必须与契约 §2 一致');
+});
+
+test('生效通道：五类各取真实键，文案与按钮符合契约 §5', () => {
+  assert.deepEqual(page.channelHint('shell.dockAutoHide'), { text: '', restart: false }, '即时');
+  assert.deepEqual(page.channelHint('shell.homeUrl'), { text: '主窗口将重建', restart: false }, '重建');
+  assert.deepEqual(page.channelHint('shell.ignoreCertificateErrors'), { text: '需重启生效', restart: true }, '需重启');
+  assert.deepEqual(page.channelHint('shell.startMinimized'), { text: '下次启动生效', restart: false }, '下次启动');
+  assert.deepEqual(page.channelHint('mods.autoEnableSuspectedFnOS'), { text: '下次打开页面生效', restart: false }, '下次文档');
+  // 仅持久化：也不出徽标
+  assert.deepEqual(page.channelHint('shell.nasProfiles'), { text: '', restart: false }, '仅持久化');
+  // 未登记的新键：按最保守的 restart 处理，绝不谎称即时
+  assert.deepEqual(page.channelHint('shell.notInContractYet'), { text: '需重启生效', restart: true }, '兜底');
+});
+
+test('生效通道：now 不出徽标，「立即重启」只对 restart 出现', () => {
+  for (const [path, channel] of Object.entries(page.KEY_CHANNELS)) {
+    const hint = page.channelHint(path);
+    assert.equal(hint.restart, channel === 'restart', `${path} 的按钮与通道不符`);
+    assert.equal(hint.text !== '', channel !== 'now' && channel !== 'persisted', `${path} 的徽标与通道不符`);
+  }
+  // 接线锁：commit 必须走表，restart 档才有按钮，按钮复用 restart_app
+  assert.ok(PAGE.includes('showChannelHint(path)'), 'commit 必须走通道提示');
+  assert.ok(PAGE.includes('hint.restart'), '按钮必须由表决定');
+  assert.ok(PAGE.includes("btn.textContent = '立即重启'"), 'restart 档必须有「立即重启」');
+  assert.ok(PAGE.includes('await api.restartApp()'), '「立即重启」必须复用 restart_app');
+  // 旧硬编码三元 if 必须删除（契约 L5：重启提示白名单只能有一条来源）
+  assert.ok(!PAGE.includes("path === 'shell.ignoreCertificateErrors'"), '证书键不得再硬编码');
+  assert.ok(!PAGE.includes("path === 'shell.globalHotkeyEnabled'"), '快捷键键不得再硬编码');
+  assert.ok(!PAGE.includes('重启程序后生效'), '旧 toast 文案必须被行内徽标取代');
+});
+
+test('生效通道：有控件的键必须登记且不是仅持久化', () => {
+  const keys = [...new Set([...HTML.matchAll(/data-patch="([^"]+)"/g)].map((m) => m[1]))];
+  assert.equal(keys.length, 35, 'data-patch 应仍是 35 个键');
+  for (const key of keys) {
+    assert.ok(page.KEY_CHANNELS[key], `${key} 有控件但没登记通道`);
+    assert.notEqual(page.KEY_CHANNELS[key], 'persisted', `${key} 有控件却是仅持久化`);
+  }
+});
