@@ -25,6 +25,11 @@ function resolveInvoke() {
 /**
  * 直通 invoke。刻意**不**在模块加载时抛错：那会让整个 `app.js` 挂掉、设置窗变白屏；
  * 改为返回 rejected Promise，由 `app.js` 的 boot/commit 捕获后显示可读的错误。
+ *
+ * `fn(...)` 外面再包一层 try/catch：Tauri 的 `invoke` 是 async、正常只返回 Promise，
+ * 但「本函数一定返回 Promise、同步抛也不穿透」必须无条件成立——未来 API 变化或
+ * 非 Tauri 的桩实现同步抛错时，调用方仍能用 `.catch()` 接住。
+ * 错误对象原样透传（调用方按 `e.message` 显示的既有逻辑不变）。
  */
 export function invoke(cmd, args) {
   const fn = resolveInvoke();
@@ -33,7 +38,8 @@ export function invoke(cmd, args) {
       `IPC 桥不可用：既没有 window.__TAURI__.core.invoke，也没有 window.__TAURI_INTERNALS__.invoke（命令 ${cmd}）`
     ));
   }
-  return Promise.resolve(fn(cmd, args));
+  try { return Promise.resolve(fn(cmd, args)); }
+  catch (e) { return Promise.reject(e); }
 }
 
 export function getConfig() { return invoke('get_config'); }
