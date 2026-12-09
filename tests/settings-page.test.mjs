@@ -899,3 +899,49 @@ test('F-A：说明文案写清「仅固定模式生效」且不静态写死 disa
   assert.ok(!/data-patch="mods\.desktopIconPerColumn"[^>]*\sdisabled/.test(HTML), '禁用态必须由 JS 推导，不能写死在 HTML');
   assert.ok(HTML.includes('id="settingsSearch"'), '页面结构未变');
 });
+
+// ---------- F-B：自定义代码随总开关联动 ----------
+
+test('F-B：总开关关闭时两条文本框禁用且内容保留', () => {
+  const off = { mods: { customCodeEnabled: false } };
+  const on = { mods: { customCodeEnabled: true } };
+  assert.equal(page.derivedControlReason('local.customCssCode', off), '需先打开上方「自定义代码」');
+  assert.equal(page.derivedControlReason('local.customJsCode', off), '需先打开上方「自定义代码」');
+  assert.equal(page.derivedControlReason('local.customCssCode', on), '');
+  assert.equal(page.derivedControlReason('local.customJsCode', on), '');
+  assert.equal(page.derivedControlReason('mods.customCodeEnabled', off), '', '开关自己不能被禁用');
+
+  const css = fakeEl({ 'data-patch': 'local.customCssCode', 'data-kind': 'textarea' });
+  const js = fakeEl({ 'data-patch': 'local.customJsCode', 'data-kind': 'textarea' });
+  css.value = 'body{color:red}';
+  js.value = 'console.log(1)';
+  const dom = fakeControlDom([css, js], fakeEl());
+  page.state.config = off;
+  page.state.configError = false;
+  page.state.siteOrigin = null;
+  page.applyControlStates(dom);
+  assert.equal(css.disabled, true);
+  assert.equal(js.disabled, true);
+  assert.equal(css.getAttribute('aria-disabled'), 'true');
+  assert.equal(css.title, '需先打开上方「自定义代码」');
+  assert.equal(css.value, 'body{color:red}', '禁用不得清空 CSS 内容');
+  assert.equal(js.value, 'console.log(1)', '禁用不得清空 JS 内容');
+
+  page.state.config = on;
+  page.applyControlStates(dom);
+  assert.equal(css.disabled, false, '打开开关后立即可编辑');
+  assert.equal(js.disabled, false);
+  assert.equal(css.getAttribute('aria-disabled'), null);
+  assert.equal(css.title, '', '原因提示要消失');
+});
+
+test('F-B：写配置串行，先内容后开关', () => {
+  assert.ok(PAGE.includes('let commitChain = Promise.resolve()'), '写配置必须走串行队列');
+  assert.ok(PAGE.includes('commitChain.then(run, run)'), '前一条失败也要继续排下一条');
+  assert.ok(/async function commitOne\(path, value\)/.test(PAGE), '提交主体抽成 commitOne，队列只负责顺序');
+  // textarea 仍是 change（失焦）提交：点击开关前的 blur 会先入队，再排开关那一条
+  assert.ok(PAGE.includes("el.addEventListener('change'"), 'textarea 必须失焦提交');
+  // 说明文案写清可见条件
+  assert.ok(HTML.includes('需先打开上方「自定义代码」才能编辑'), '行内说明必须写清原因');
+  assert.ok(!/data-patch="local\.(customCssCode|customJsCode)"[^>]*\sdisabled/.test(HTML), '禁用态由 JS 推导，不能写死在 HTML');
+});

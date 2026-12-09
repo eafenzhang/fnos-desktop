@@ -300,6 +300,10 @@ export function derivedControlReason(path, config) {
     if (mods.desktopIconLayoutEnabled === false) return '桌面图标布局已关闭，仅固定模式生效';
     if (mods.desktopIconLayoutMode !== 'fixed') return '仅固定模式生效';
   }
+  // F-B：自定义 CSS/JS 只在总开关打开时可编辑；关闭时禁用但不清空内容。
+  if (key === 'local.customCssCode' || key === 'local.customJsCode') {
+    if (mods.customCodeEnabled !== true) return '需先打开上方「自定义代码」';
+  }
   return '';
 }
 
@@ -725,7 +729,24 @@ function showChannelHint(path) {
   el.appendChild(btn);
 }
 
+/**
+ * 写配置的串行队列。
+ *
+ * 典型时序：用户在自定义 CSS 里打字 → 点击「自定义代码」开关 → 浏览器先 `blur`
+ * 触发 textarea 的 `change`（提交内容）→ 再跑开关的 `click`（提交开关）。两次
+ * `set_config` 并发时，后返回的响应会覆盖先返回的配置（显示值 ≠ 磁盘值），甚至丢内容。
+ * 串起来后顺序就是用户操作的顺序：先内容、后开关。
+ */
+let commitChain = Promise.resolve();
+
 async function commit(path, value) {
+  const run = () => commitOne(path, value);
+  const next = commitChain.then(run, run);
+  commitChain = next.then(() => {}, () => {});
+  return next;
+}
+
+async function commitOne(path, value) {
   if (path === 'shell.webviewProxy' && !validWebviewProxy(value)) {
     notice('页面代理格式不正确：用 http://host:port 或 socks5://host:port（不含路径/账号密码）', true);
     await refreshConfig();
