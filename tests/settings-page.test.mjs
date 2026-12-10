@@ -1232,3 +1232,58 @@ test('UI-4：:root 之外不得出现颜色字面量（hex / rgb / hsl）', () =
   });
   assert.deepEqual(offenders, [], `:root 之外出现颜色字面量：${offenders.join(', ')}`);
 });
+
+// ---------- 账号管理（2026-12-10 用户要求「登录过的账号要保存好」） ----------
+
+test('账号：地址簿项带 account 字段，且只记名字不存密码', () => {
+  const page = read('../ui/settings/settings-page.js');
+  const html = read('../ui/settings/settings.html');
+  const rust = read('../src-tauri/src/config.rs');
+
+  // Rust 侧：NasProfile 必须有 account 字段（camelCase 序列化）
+  assert.match(rust, /pub struct NasProfile\s*\{[\s\S]*?pub account: String,/,
+    'NasProfile 必须带 account 字段');
+  // 落盘前必须净化（截断 64 + 去控制字符），不能把任意长度的页面文本写进配置
+  assert.match(rust, /\.chars\(\)\s*\.map\(\|c\| if c\.is_control\(\)/,
+    'account 必须去掉控制字符');
+  // 必须**真的**是 64：只查 take( 存在的话，改成 take(9999) 也能过（变异测试确认过）。
+  assert.match(rust, /take\(64\)/, 'account 必须在 sanitize 里截断到 64');
+  assert.ok(!/take\(9999\)|take\(usize::MAX\)|take\(999999\)/.test(rust),
+    'account 不得放宽截断上限');
+  // **绝不能有 password 字段**
+  assert.ok(!/pub (password|passwd|credential|token): String/.test(rust),
+    'NasProfile / Config 不得保存任何密码或凭据字段');
+
+  // 前端：列表里显示「上次登录」，没有时给明确空态
+  assert.ok(page.includes('上次登录：'), '列表必须显示上次登录的账号名');
+  assert.ok(page.includes('还没登录过'), '没有账号时必须给空态而不是留白');
+  // 编辑入口存在
+  assert.ok(page.includes('editProfileAccount'), '必须有编辑账号的入口');
+  assert.ok(page.includes("acctBtn.textContent = '账号'"), '入口文案必须是「账号」');
+  // 说明「只保存名字」——这是安全承诺的一部分，必须在 UI 上可见
+  assert.ok(page.includes('只保存名字，不保存密码'),
+    'UI 必须明说只存账号名，不存密码');
+  // 地址簿卡片要在设置页里（通用分页）
+  assert.ok(html.includes('NAS 地址簿'), '地址簿卡片必须在设置页里');
+});
+
+test('账号：编辑账号不依赖 prompt 也能安全降级', () => {
+  const page = read('../ui/settings/settings-page.js');
+  // 单测环境 / 极简宿主没有 window.prompt —— 必须显式判空并如实提示，
+  // 不能直接调（会抛 ReferenceError，把整个点击流程打断）
+  assert.ok(page.includes("typeof window.prompt === 'function'"),
+    '必须先判断 prompt 是否可用');
+  assert.ok(page.includes('当前环境不支持输入框'),
+    '没有 prompt 时必须给明确提示，不能静默失败');
+});
+
+test('账号：saveNasProfiles 走 set_config，不新增 IPC', () => {
+  const page = read('../ui/settings/settings-page.js');
+  const fn = page.slice(page.indexOf('async function saveNasProfiles'));
+  const body = fn.slice(0, fn.indexOf('\n}'));
+  assert.ok(body.includes('api.setConfig'), '必须走已有的 set_config');
+  assert.ok(body.includes('shell: { nasProfiles: profiles }'),
+    '必须写 shell.nasProfiles（不新增配置段）');
+  assert.ok(body.includes('adoptConfig'),
+    '必须采纳 set_config 的返回值（显示值 = 生效值）');
+});

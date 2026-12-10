@@ -1130,6 +1130,14 @@ export function renderNasProfiles() {
     url.title = profile.url;
     main.appendChild(name);
     main.appendChild(url);
+    // 上次登录的账号（只显示名字，不存密码）。没有就提示一下——不是错误，
+    // 只是说明这台 NAS 还没在这个壳里登录过。
+    const acct = doc.createElement('div');
+    acct.className = 'nas-profile-account';
+    acct.textContent = profile.account
+      ? `上次登录：${profile.account}`
+      : '还没登录过';
+    main.appendChild(acct);
     row.appendChild(main);
 
     const controls = doc.createElement('div');
@@ -1140,6 +1148,14 @@ export function renderNasProfiles() {
     switchBtn.textContent = isActive ? '当前' : '切换';
     switchBtn.disabled = isActive;
     switchBtn.addEventListener('click', () => { switchNasProfile(index); });
+    // 编辑账号（只记名字；密码永远由 WebView2 自己管理）
+    const acctBtn = doc.createElement('button');
+    acctBtn.className = 'btn';
+    acctBtn.type = 'button';
+    acctBtn.textContent = '账号';
+    acctBtn.title = '记下这台 NAS 上次用的账号名（不保存密码）';
+    acctBtn.addEventListener('click', () => { editProfileAccount(index); });
+    controls.appendChild(acctBtn);
     const del = doc.createElement('button');
     del.className = 'btn danger';
     del.type = 'button';
@@ -1172,6 +1188,36 @@ async function removeNasProfile(index) {
   await saveNasProfiles(profiles);
 }
 
+/**
+ * 编辑某个地址的「上次登录账号」（只记名字）。
+ *
+ * 为什么用 window.prompt 而不是自建对话框：设置页刻意保持零依赖、无弹层框架；
+ * 一个纯文本的单字段编辑不值得引入一套模态框（还要处理焦点陷阱/Esc/遮罩）。
+ * 输入会经 config.rs 的 sanitize（去控制字符、截断 64 字符），落盘前不再额外处理。
+ */
+async function editProfileAccount(index) {
+  const profiles = currentNasProfiles();
+  const profile = profiles[index];
+  if (!profile) return;
+  // 没有 prompt（单测环境 / 极简宿主）就直接放弃，不猜用户想填什么
+  const ask = typeof window !== 'undefined' && typeof window.prompt === 'function'
+    ? window.prompt
+    : null;
+  if (!ask) {
+    notice('当前环境不支持输入框，无法编辑账号名', true);
+    return;
+  }
+  const next = ask(
+    `这台 NAS（${profile.name || profile.url}）上次用的账号名：
+只保存名字，不保存密码。`,
+    profile.account || ''
+  );
+  if (next === null) return; // 取消
+  profiles[index] = { ...profile, account: String(next).trim().slice(0, 64) };
+  await saveNasProfiles(profiles);
+  notice(profiles[index].account ? '已记下账号名' : '已清空账号名');
+}
+
 async function addNasProfile() {
   const doc = dom();
   if (!doc) return;
@@ -1190,7 +1236,7 @@ async function addNasProfile() {
   }
   const name = String((nameInput && nameInput.value) || '').trim().slice(0, 32)
     || nasProfileNameFromUrl(url);
-  profiles.push({ name, url });
+  profiles.push({ name, url, account: '' });
   await saveNasProfiles(profiles);
   if (nameInput) nameInput.value = '';
   if (urlInput) urlInput.value = '';
@@ -1208,7 +1254,13 @@ async function saveCurrentNasProfile() {
     notice('当前地址已经在地址簿里了');
     return;
   }
-  profiles.push({ name: nasProfileNameFromUrl(url), url });
+  // 同一 host 之前记过账号的，把账号名带过来（换地址但同一台 NAS 时很有用）
+  const prev = profiles.find((p) => nasProfileKey(p.url) === nasProfileKey(url));
+  profiles.push({
+    name: nasProfileNameFromUrl(url),
+    url,
+    account: (prev && prev.account) || '',
+  });
   await saveNasProfiles(profiles);
   notice('已保存当前 NAS 地址');
 }

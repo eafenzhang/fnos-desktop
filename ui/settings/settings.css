@@ -283,6 +283,11 @@ mark.hit {
   font: var(--fs-xs)/1.5 var(--mono); color: var(--faint);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* 上次登录的账号名：与 URL 同一行高，但用正文色——它比地址更重要（用户靠它认账号） */
+.nas-profile-account {
+  font-size: var(--fs-xs); color: var(--muted); margin-top: var(--s-hair);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .nas-profile-item.active .nas-profile-name { color: var(--accent-text); }
 
 /* 配置读取失败：常驻错误条（不能像 toast 一样 3 秒消失，否则控件停在假默认值上） */

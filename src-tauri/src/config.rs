@@ -146,6 +146,18 @@ impl WindowGeom {
 pub struct NasProfile {
     pub name: String,
     pub url: String,
+    /// 这个地址上次登录的账号名（**只记名字，不存密码**）。
+    ///
+    /// 用途（2026-12-10 用户要求「登录过的账号要保存好」）：
+    /// - 设置页地址簿里显示「上次用 xx 登录」，帮用户认出这台 NAS 用哪个号；
+    /// - 未来「同地址多账号」切换时作为账号列表的最小单位
+    ///   （每个 `NasProfile` = 一个地址 + 一个账号）。
+    ///
+    /// **为什么只记名字**：登录凭据（会话 cookie）由 WebView2 自己管理并持久化在
+    /// 用户数据目录里——那是唯一能真正「自动登录」的机制，本壳不需要也不应该复制它。
+    /// 本壳**不保存密码**：一旦落盘就等于把凭据明文放进一个 JSON，收益（省一次输入）
+    /// 远小于风险（配置目录被同步/备份/误传）。
+    pub account: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -941,7 +953,19 @@ fn sanitize_nas_profiles_field(obj: &mut Map<String, Value>, key: &str) {
                     if url.is_empty() {
                         return None;
                     }
-                    Some(serde_json::json!({ "name": name, "url": url }))
+                    // account：只记账号名（不存密码）。截断到 64 字符，控制字符按空白折掉，
+                    // 与其他自由文本字段同一纪律（页面可控文本不能带进配置文件里乱长）。
+                    let raw_account =
+                        o.get("account").and_then(Value::as_str).unwrap_or("");
+                    let account: String = raw_account
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect::<String>()
+                        .trim()
+                        .chars()
+                        .take(64)
+                        .collect();
+                    Some(serde_json::json!({ "name": name, "url": url, "account": account }))
                 })
                 .collect::<Vec<Value>>(),
         ),
@@ -1168,7 +1192,8 @@ impl Config {
                     .map(str::to_string)
                     .unwrap_or_else(|| "NAS".into());
             }
-            profiles.push(NasProfile { name, url });
+            let account: String = profile.account.trim().chars().take(64).collect();
+            profiles.push(NasProfile { name, url, account });
             if profiles.len() >= 8 {
                 break;
             }
