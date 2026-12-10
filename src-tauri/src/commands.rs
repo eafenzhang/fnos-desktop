@@ -6613,17 +6613,10 @@ mod tests {
                 default_json.contains(&format!("\"allow-{kebab}\"")),
                 "capabilities/default.json 缺少 allow-{kebab}（设置窗会被 ACL 拒绝）"
             );
-            if cmd == "open_url" {
-                // **既有的、已知的**覆盖缺口（T9 的评审已记录，T13a 的描述里也写明「留待整支
-                // 评审 triage，本轮不扩大范围」）：`open_url` 同样没有对远程的授权，所以少一条
-                // deny 不构成授权面。本轮不顺手改它——那会把「谁决定的、为什么」变得含糊。
-                // 这里显式钉住「只有它是例外」，将来补上 deny 时这条断言会失败并提醒更新描述。
-                assert!(
-                    !remote_deny.contains("\"deny-open-url\""),
-                    "open_url 的 deny 缺口是已知项；若要补上，请同时更新 remote-deny.json 的描述与本断言"
-                );
-                continue;
-            }
+            // `open_url` 曾是**已知的**覆盖缺口（T9 评审记录「留待 triage，本轮不扩大范围」）：
+            // 它本来也没有对远程的授权，所以少一条 deny 不构成授权面。现已补上
+            // `deny-open-url`——20 条设置窗命令全部有对应的 deny，这里不再保留例外分支。
+            // 若将来有人想放开它，这条断言会先红。
             assert!(
                 remote_deny.contains(&format!("\"deny-{kebab}\"")),
                 "capabilities/remote-deny.json 缺少 deny-{kebab}"
