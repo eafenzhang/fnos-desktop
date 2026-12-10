@@ -1064,4 +1064,93 @@ test('Rust 同义 · normalizeNasUrl 与 config::parse_web_url 语义一致（�
   assert.equal(page.originOf(page.normalizeNasUrl('https://NAS.local:5666/a/b')), 'https://nas.local:5666');
 });
 
+// ---------- UI-1 / UI-2 / UI-4 机器验收（三轴清单 §2，2026-12-10 补） ----------
+//
+// 这三条此前只在文档里写了判定标准，没有机器检查——「口径有了、门禁没有」正是
+// 文档承诺最容易腐烂的位置。它们都只读源码/字节，不需要浏览器（本机起不了 GUI）。
+
+test('UI-1：:root 之外不得出现 padding/margin/gap/border-radius 的 px 字面量', () => {
+  // 刻度的意义是「改一处全站一致」。规则里散一个 7px，这个承诺就是假的。
+  // 允许的例外只有两种，都在规范里写明：1px（贴合边框）与 0。
+  // 几何派生值（胶囊圆角 = 高的一半、进度条半高）必须走 :root 的具名常量。
+  const css = read('../ui/settings/settings.css');
+  const rootMatch = css.match(/:root\s*\{[\s\S]*?\n\}/);
+  assert.ok(rootMatch, 'settings.css 必须有 :root 块');
+  const body = css.slice(0, rootMatch.index) + css.slice(rootMatch.index + rootMatch[0].length);
+  const offenders = [];
+  body.split('\n').forEach((line, i) => {
+    for (const prop of ['padding', 'margin', 'gap', 'border-radius']) {
+      const m = new RegExp(`\b${prop}\s*:\s*([^;{}]+);`).exec(line);
+      if (!m) continue;
+      for (const raw of m[1].matchAll(/(\d+(?:\.\d+)?)px/g)) {
+        if (Number(raw[1]) !== 1) {
+          offenders.push(`行 ${i + 1}: ${prop}: ${m[1].trim()}`);
+          break;
+        }
+      }
+    }
+  });
+  assert.deepEqual(offenders, [], `这些声明用了刻度外的 px 字面量：\n${offenders.join('\n')}`);
+});
+
+test('UI-1：:root 里的刻度变量必须是 4 的倍数（具名例外除外）', () => {
+  const css = read('../ui/settings/settings.css');
+  const root = css.match(/:root\s*\{[\s\S]*?\n\}/)[0];
+  const offenders = [];
+  for (const m of root.matchAll(/(--[\w-]+)\s*:\s*(\d+)px;/g)) {
+    const [, name, value] = m;
+    // 具名例外三类，各有理由：
+    //   · s-* / r-half / r-switch：几何派生值（贴合缝隙、胶囊半高），规范允许；
+    //   · fs-*：字号不是间距刻度（11/12/13 是视觉层级，与 4 的倍数无关）；
+    //   · r1..r4 / r-pill：圆角刻度自成一套（6/8/12/16 + 药丸 999），既有设计值。
+    if (/^--(s-hair|s-snug|s-tight|s-pill-y|s-pill-x|s-seg-y|s-ctl-x|s-btn-y|r-half|r-switch|fs-|r\d|r-pill$)/.test(name)) continue;
+    if (Number(value) % 4 !== 0) offenders.push(`${name}: ${value}px`);
+  }
+  assert.deepEqual(offenders, [], `刻度量必须是 4 的倍数：${offenders.join(', ')}`);
+});
+
+test('UI-2：card-head 尚未实现（未完成的验收项，不是已完成）', () => {
+  // 这条**刻意**断言「未实现」，而不是把缺陷写成契约。
+  //
+  // 三轴清单 UI-2 要求「每个 .card 首行是 .card-head（标题 + 一句说明）」。
+  // 现状：settings.html / settings.css / settings-page.js 三处都没有 card-head
+  //       （10 张卡片都是 `<div class="card">` 直接跟 `.row` 平铺）。
+  //
+  // 为什么不本轮补上：这是**视觉重设计**（要把每张卡片的首行提升成标题层、
+  //   决定分区名、调整间距层次），而本机提权导致 WebView2 建窗返回 0x80070005，
+  //   起不了 GUI —— 改完无法验证视觉。在无法验证的环境里做纯视觉改动，
+  //   等于把「看起来对」当成「验证过」，比不做更糟。
+  //
+  // 这条断言的作用：将来谁实现 UI-2，这里会**变红**并提醒他把本条改成
+  //   「每个 card 都有 card-head」的真实验收（判定标准见三轴清单 §2 UI-2）。
+  const html = read('../ui/settings/settings.html');
+  const css = read('../ui/settings/settings.css');
+  assert.equal(
+    (html.match(/card-head/g) || []).length, 0,
+    'UI-2 已实现：请把本条改成「每个 card 都必须有 card-head」的正向断言'
+  );
+  assert.equal(
+    (css.match(/\.card-head/g) || []).length, 0,
+    'UI-2 已实现（CSS 侧）：同上下调本条'
+  );
+  // 同时钉住「现在的卡片数」，让实现者知道要覆盖多少张
+  const cards = [...html.matchAll(/<div class="card"[^>]*>/g)];
+  assert.equal(cards.length, 10, `卡片数变了（${cards.length}），实现 UI-2 时要一并覆盖`);
+});
+
+test('UI-4：:root 之外不得出现颜色字面量（hex / rgb / hsl）', () => {
+  // 规范：颜色只在 :root 定义，正文对比度才有唯一的调整点。
+  // 这条与 UI-1 是一对——一个是颜色，一个是尺寸。
+  const css = read('../ui/settings/settings.css');
+  const root = css.match(/:root\s*\{[\s\S]*?\n\}/)[0];
+  const body = css.replace(root, '');
+  const offenders = [];
+  body.split('\n').forEach((line, i) => {
+    // 跳过纯注释行（说明文字里可能提到色值）
+    if (/^\s*(\/\*|\*)/.test(line)) return;
+    const m = /#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(/.exec(line);
+    if (m) offenders.push(`行 ${i + 1}: ${m[0]}`);
+  });
+  assert.deepEqual(offenders, [], `:root 之外出现颜色字面量：${offenders.join(', ')}`);
+});
 });

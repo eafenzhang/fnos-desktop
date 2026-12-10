@@ -1033,8 +1033,20 @@ fn build_main_window_with<R: Runtime>(
 
     // —— 标签页栏：本地资产页，无注入、无上报通道，授权面见
     //    `capabilities/titlebar.json`（拖拽 + 三个标签页命令，仅此而已）。
+    //
+    // PT-2 埋点：标题栏是**本地资产**（`titlebar.html` 嵌在二进制里，不联网），它的
+    // 首篇文档加载完成 ≈ 「窗口已经能点」（标签条与 ─ □ × 就位，拖拽区可用）。
+    // 这是 PT-2 原目标「标题栏可点」最接近的宿主侧可观测信号——比主窗口页面加载完成更早、
+    // 也更贴近用户感知（用户的第一个动作是拖窗口或点标签，不是等 fnOS 画完）。
+    // 注意它**不覆盖**合成器上屏（仍是「加载完成」而不是「像素出现在屏幕上」）；
+    // 要精确到上屏需要 UI Automation 轮询，本仓不做（见性能基线 §10.1）。
     let (lw, lh) = logical_inner_size(&window)?;
-    let titlebar = WebviewBuilder::new(TITLEBAR_WEBVIEW, WebviewUrl::App("titlebar.html".into()));
+    let titlebar = WebviewBuilder::new(TITLEBAR_WEBVIEW, WebviewUrl::App("titlebar.html".into()))
+        .on_page_load(|_webview, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                record_titlebar_first_paint();
+            }
+        });
     window.add_child(
         titlebar,
         LogicalPosition::new(0.0, 0.0),
@@ -1392,7 +1404,15 @@ fn suspend_webview<R: Runtime>(app: &AppHandle<R>, label: &str) -> Result<(), St
                         .unwrap()
                         .insert(label_for_handler.clone());
                 }
-                flog!("[fnos] 标签已休眠：{label_for_handler}");
+                // PT-3 埋点：休眠完成时打一行渲染进程内存（Working Set，单位 MB）。
+                // 目标值是「休眠后进行私有内存下降 ≥30%」——单行数字不够算结论，必须配
+                // 休眠**前**的一行（`tab_suspend` 入口打的那条）才能比。两行同一个 label，
+                // 日志里相邻可读。
+                flog!(
+                    "[fnos] 标签已休眠：{}（WebView2 进程 working set {}）",
+                    label_for_handler,
+                    working_set_label()
+                );
                 // 标题栏要把这个标签标成「已休眠」；命令返回时回调还没到，必须在这里补推。
                 push_tabs(&app_for_cb);
             } else {
@@ -1738,6 +1758,11 @@ pub fn tab_suspend<R: Runtime>(app: AppHandle<R>, label: String) -> Result<(), S
     {
         return Ok(()); // 已休眠：幂等
     }
+    // PT-3 埋点：休眠**前**的基线（与休眠完成回调里那条配对，才能算「下降多少」）。
+    flog!(
+        "[fnos] 标签休眠前：{label}（WebView2 进程 working set {}）",
+        working_set_label()
+    );
     suspend_webview(&app, &label)
 }
 
@@ -2578,7 +2603,16 @@ pub async fn tab_switch<R: Runtime>(app: AppHandle<R>, label: String) -> Result<
     if !exists {
         return Err(format!("标签页不存在：{label}"));
     }
+    // PT-3 埋点：标签切换耗时（点击 → 目标 Webview 可见且拿到焦点）。
+    // 只记一次 `Instant::now()` + 一行日志，不做任何聚合——数字的用法是在 `app.log` 里
+    // 取 p95（见 `docs/analysis/2026-12-09-性能基线.md` §4 的测法）。
+    // 目标值：p95 ≤ 150 ms（release、6 个标签、含一次 Resume）。
+    let started = std::time::Instant::now();
     activate_tab(&app, &label);
+    flog!(
+        "[fnos] 标签切换 {} ms（{label}）",
+        started.elapsed().as_millis()
+    );
     Ok(())
 }
 
@@ -4118,6 +4152,34 @@ static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceL
 static STARTUP_TIMING_DONE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// 标题栏首篇文档的加载时刻（PT-2 的「窗口可点」口径）只记一次。
+static TITLEBAR_READY_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 记一次「标题栏页面加载完成」的耗时——PT-2 目标里的**窗口可交互**口径。
+///
+/// 与 [`record_startup_timing`] 是两条独立读数，不能合并：
+/// - 本函数：`进程启动 → titlebar.html 加载完成`。titlebar 是本地资产、不联网，
+///   它一完成标签条与窗口控制按钮就位，窗口已经能点。这是 PT-2 想要的数字。
+/// - `record_startup_timing`：`进程启动 → fnOS 主文档加载完成`（或错误页 / 超时）。
+///   它包含一次真实网络往返，天然晚于本函数，是「页面可看」而不是「窗口可点」。
+///
+/// 日志格式：`[fnos] 窗口可点耗时 <整数> ms（标题栏页面加载完成）`。
+/// 单独一行而不是复用「启动耗时」，是为了让两份数字各自可 grep、互不覆盖
+/// （重建主窗口时会再建一次标题栏，那时 `TITLEBAR_READY_DONE` 已置位，不会误记）。
+fn record_titlebar_first_paint() {
+    if TITLEBAR_READY_DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    match PROCESS_START.get() {
+        Some(start) => flog!(
+            "[fnos] 窗口可点耗时 {} ms（标题栏页面加载完成）",
+            start.elapsed().as_millis()
+        ),
+        None => flog!("[fnos] 窗口可点耗时 未完成（进程启动时刻未记录）"),
+    }
+}
+
 /// `main()` 的第一件事：把进程启动时刻记下来（埋点起点）。
 ///
 /// 重复调用只有第一次生效——正常启动只会调一次，这里只是不让"多调一次"改变口径。
@@ -4132,6 +4194,115 @@ fn startup_timing_message(ms: u128, outcome: &str) -> String {
 
 /// 没有起点时的固定文案：写「未完成」，绝不编一个毫秒数出来。
 const STARTUP_TIMING_NO_START: &str = "[fnos] 启动耗时 未完成（进程启动时刻未记录）";
+
+/// 当前所有 **WebView2 渲染进程**（`msedgewebview2.exe`）的 Working Set 合计（MB，取整）。
+///
+/// 用途：PT-3 的内存埋点——休眠前 / 休眠完成各打一行，两行相减就是「休眠释放了多少」。
+/// 目标是**相对变化**（≥30%），所以只报一个可比的数字，不试图归因到单个标签：
+/// WebView2 的渲染进程可能被多个标签共享（同源同站点会合并），按标签拆分反而会给出
+/// 看起来精确、实际错误的数字。
+///
+/// **必须按进程名过滤**：只按 pid 求和会把整台机器的所有进程都算进来（数字看着像、语义全错）。
+/// 拿不到（非 Windows / 查询失败 / 一个都没找到）时返回 `None`，日志里写「未取到」——
+/// 不写 0，0 会被当成「内存已经降到零」这种错误结论。
+#[cfg(windows)]
+fn renderer_working_set_mb() -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// 只统计这个可执行文件（WebView2 的宿主进程名，各版本稳定）。
+    const TARGET_EXE: &str = "msedgewebview2.exe";
+    // 进程数上限：一屏标签最多 24 个，加上共享的渲染/GPU/utility 进程，512 个足够；
+    // 超出的部分不追（宁可少报，不为了完整而无限增长）。
+    const MAX_PIDS: usize = 512;
+
+    let mut pids = [0u32; MAX_PIDS];
+    let mut needed: u32 = 0;
+    // SAFETY：`pids` 是可写的定长缓冲，长度按字节传入；失败只返回 0。
+    let ok = unsafe {
+        K32EnumProcesses(
+            pids.as_mut_ptr(),
+            (MAX_PIDS * std::mem::size_of::<u32>()) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let count = (needed as usize / std::mem::size_of::<u32>()).min(MAX_PIDS);
+
+    let mut total_bytes: u64 = 0;
+    let mut matched = 0usize;
+    for &pid in &pids[..count] {
+        if pid == 0 {
+            continue;
+        }
+        // SAFETY：OpenProcess 失败返回空句柄，下面的分支直接跳过；成功时一定 CloseHandle。
+        let handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // 先取 exe 名，只统计 WebView2 自己的进程（系统进程这里多半取不到名字，跳过即可）。
+        let mut name_buf = [0u16; 260];
+        let mut name_len: u32 = name_buf.len() as u32;
+        let named = unsafe {
+            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, name_buf.as_mut_ptr(), &mut name_len)
+        };
+        let is_target = if named != 0 && name_len > 0 {
+            let full = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            full.rsplit(['\\', '/'])
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case(TARGET_EXE))
+        } else {
+            false
+        };
+        if !is_target {
+            unsafe { CloseHandle(handle) };
+            continue;
+        }
+        // Working Set 走 PROCESS_MEMORY_COUNTERS_EX（`_EX` 里有 PrivateUsage；
+        // 这里先只取 WorkingSetSize——目标值是相对变化，工作集口径对所有 WebView2 进程一致）。
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let got = unsafe {
+            K32GetProcessMemoryInfo(
+                handle,
+                &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if got != 0 {
+            matched += 1;
+            total_bytes += counters.WorkingSetSize as u64;
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(total_bytes / (1024 * 1024))
+}
+
+/// 非 Windows：没有可比的 Working Set 口径，如实返回 `None`。
+#[cfg(not(windows))]
+fn renderer_working_set_mb() -> Option<u64> {
+    None
+}
+
+/// 日志里那一格的文字：拿不到就写「未取到」，不写 0。
+fn working_set_label() -> String {
+    match renderer_working_set_mb() {
+        Some(mb) => format!("{mb} MB"),
+        None => "未取到".to_string(),
+    }
+}
 
 /// 记一次启动耗时：进程内只认第一次；没有起点时写「未完成」，不编数字。
 fn record_startup_timing(outcome: &str) {
@@ -7844,6 +8015,93 @@ mod tests {
         assert!(STARTUP_TIMING_NO_START.contains("未完成"));
         assert!(!STARTUP_TIMING_NO_START.contains(" ms"));
     }
+
+    /// PT-2：两条启动读数必须**同时存在且互不覆盖**（2026-12-10 补齐）。
+    ///
+    /// 为什么不能只用一条：`启动耗时` 的终点是 fnOS 主文档加载完成（含一次网络往返），
+    /// 而 PT-2 的目标是「窗口可点」——那是标题栏（本地资产）加载完成。两者相差一个
+    /// 页面加载时间，合并成一条就再也分不出「慢在窗口」还是「慢在 NAS」。
+    #[test]
+    fn pt2_window_interactive_timing_is_separate_from_page_timing() {
+        let src = include_str!("commands.rs");
+        // 两条读数各自的日志前缀都在
+        for needle in ["[fnos] 启动耗时 {ms} ms（{outcome}）",
+                       "[fnos] 窗口可点耗时 {} ms（标题栏页面加载完成）"] {
+            assert!(src.contains(needle), "缺一条启动读数：{needle}");
+        }
+        // 标题栏那条必须挂在自己的 on_page_load 上，且判 Finished（Started 每次都来）
+        let tb = src
+            .find("WebviewUrl::App(\"titlebar.html\".into())")
+            .expect("标题栏构造必须存在");
+        let tail = &src[tb..];
+        let hook_end = tail.find("window.add_child").expect("标题栏必须被 add_child");
+        let hook = &tail[..hook_end];
+        assert!(
+            hook.contains("on_page_load"),
+            "标题栏必须挂 on_page_load 才能拿到首篇文档加载完成"
+        );
+        assert!(
+            hook.contains("PageLoadEvent::Finished"),
+            "只认 Finished：Started 每次导航都来"
+        );
+        assert!(
+            hook.contains("record_titlebar_first_paint"),
+            "标题栏加载完成必须落到 record_titlebar_first_paint"
+        );
+        // 只记一次：重建窗口会再建标题栏，不能覆盖首读
+        assert!(
+            src.contains("TITLEBAR_READY_DONE.swap(true"),
+            "窗口可点耗时必须只记第一次（否则重建主窗口会把数字改掉）"
+        );
+    }
+
+    /// PT-3 埋点：标签切换耗时与休眠内存两行日志的**形状**是承诺。
+    ///
+    /// 为什么要锁字符串：这两行是性能目标的唯一可回传证据（release 没有控制台），
+    /// 措辞/字段顺序一改，`docs/analysis/2026-12-09-性能基线.md` 里的取数方法就失效，
+    /// 而失败方式是「日志还在、但 grep 不到」——没人会发现。锁的是**语义片段**而不是
+    /// 整句措辞，允许改标点与空格。
+    #[test]
+    fn pt3_instrumentation_lines_keep_their_shape() {
+        let src = include_str!("commands.rs");
+        // 目标串用 `concat!` 拼出来：否则本测试自己的字面量也会被 `matches` 数进去。
+        let switch_line = concat!("[fnos] 标签切换 ", "{} ms（{label}）");
+        assert_eq!(
+            src.matches(switch_line).count(),
+            1,
+            "标签切换耗时行必须恰好一处（tab_switch 里）"
+        );
+        assert!(
+            src.contains("let started = std::time::Instant::now();"),
+            "标签切换必须在 activate_tab 之前起表"
+        );
+        // 计时必须包住 activate_tab（点击到可见的那一段），不能只量命令解析：
+        // 两条的相对顺序就是这条断言的全部含义。
+        let t_start = src.find("let started = std::time::Instant::now();").unwrap();
+        let t_act = src.find("    activate_tab(&app, &label);").unwrap();
+        let t_log = src.find("started.elapsed().as_millis()").unwrap();
+        assert!(
+            t_start < t_act && t_act < t_log,
+            "计时区间必须是 start → activate_tab → 日志 这个顺序"
+        );
+        // 休眠：前后两行都要在，且都写 working set（配对才能算下降比例）
+        let before_line = concat!("[fnos] 标签休眠前：{label}", "（WebView2 进程 working set {}）");
+        let after_line = concat!("[fnos] 标签已休眠：{}", "（WebView2 进程 working set {}）");
+        assert_eq!(
+            src.matches(before_line).count(),
+            1,
+            "休眠**前**的内存基线必须恰好一处（与完成回调那行配对）"
+        );
+        assert_eq!(
+            src.matches(after_line).count(),
+            1,
+            "休眠**完成**的内存行必须恰好一处"
+        );
+        // 平台判定函数存在（非 Windows 返回 None，而不是编译不过）
+        #[cfg(not(windows))]
+        assert!(renderer_working_set_mb().is_none());
+    }
+
 
     /// n 次取中位数（微秒）。
     fn median_micros_cmd(n: usize, mut f: impl FnMut() -> usize) -> f64 {

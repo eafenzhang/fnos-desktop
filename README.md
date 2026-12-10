@@ -199,9 +199,9 @@ npm test                    # 前端契约测试（shim / bootstrap / dock / win
 | `src-tauri/src/` | Rust 侧：`paths`（配置/资源路径）、`config`（配置与归一化）、`injector`（注入载荷与资产嵌入）、`logfile`（release 版日志落盘）、`tray`（托盘）、`updater`（检查更新 / 自动下载 / 校验 / 静默安装）、`commands`（IPC + 窗口 / 错误页 / 加载观测 / 标签页） |
 | `src-tauri/inject/` | `shim.js`（页面侧 chrome.\* 兼容层 + 上报通道）、`bootstrap.js`（配置装配与注入闸门）、`dock.js`（Dock 自动隐藏 + 空间回收）、`keepalive.js`（登录保活）、`windowpos.js`（桌面内窗口居中 / 最大化往返跟随）、`keys.js`（标签快捷键 + 同源 iframe 转发） |
 | `src-tauri/assets/fnos-mods/` | 上游 vendored 资源 + `LICENSE` + `NOTICE`（provenance 与 SHA-256 表） |
-| `ui/settings/` | 设置窗前端（零依赖、零构建链）：`settings.html` / `settings-page.js`（分页设置 + 首次引导）、`bridge.js`（IPC 桥）、`page-items.js`（完美图标逐项数据层）、`titlebar.*`（一行式标签栏 / 右键菜单 / 更新徽标）、`error.html`（内置错误页） |
+| `ui/settings/` | 设置窗前端（零依赖、零构建链）：`settings.html` / `settings-page.js`（分页设置 + 首次引导）、`settings-pure.js`（纯函数层：origin 形状 / 代理预检 / URL 归一化 / 白名单——Rust 规则的 JS 镜像，可单测）、`bridge.js`（IPC 桥）、`page-items.js`（完美图标逐项数据层）、`titlebar.*`（一行式标签栏 / 右键菜单 / 更新徽标）、`error.html`（内置错误页） |
 | `src-tauri/scripts/` | `sign-windows.ps1`（可选 Authenticode 签名钩子；无证书时跳过） |
-| `tests/` | Node 契约测试（193 项）与 Rust 单测（175 项；源码 176 个 `#[test]`，1 个 `#[ignore]`）。数字随改动增长，以 `cargo test` / `node --test` 实测为准 |
+| `tests/` | Node 契约测试（241 项）与 Rust 单测（191 项；源码 192 个 `#[test]`，1 个 `#[ignore]`）。数字随改动增长，以 `cargo test` / `node --test` 实测为准 |
 | `docs/` | 设计文档与验收记录 |
 | `.github/workflows/` | 测试门禁 / 自动构建 / 发版 |
 
