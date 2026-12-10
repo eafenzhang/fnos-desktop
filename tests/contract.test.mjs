@@ -154,6 +154,8 @@ test('跨语言：应用项通道的 type 集合（report.rs == app.js == shim.j
     [],
     `TITLES 只允许出现在 isAppItemsType 与 REPORT_TYPES 里：${JSON.stringify(titlesLines)}`
   );
+});
+
 test('跨语言：飞牛域名族清单（injector::FNOS_FAMILY_DOMAINS == content-script 的签名正则）', () => {
   // 这是本仓**最后一处**没有机器校验的镜像判据（架构基线 P0-1 第 3 份）：
   // - 页面侧闸门用 `injector::FNOS_FAMILY_DOMAINS` 生成正则（**放行**载荷）；
@@ -194,6 +196,4 @@ test('跨语言：飞牛域名族清单（injector::FNOS_FAMILY_DOMAINS == conte
   for (const d of rustDomains) {
     assert.ok(!d.startsWith('.'), `FNOS_FAMILY_DOMAINS 里的域名不得带前导点：${d}`);
   }
-});
-
 });

@@ -1008,6 +1008,8 @@ test('完美图标：宿主带截断元数据时显示「仅加载前 N 项，�
     { truncated: true, totalCount: 500, shownCount: 2, reason: 'channel-budget' });
   assert.ok(PAGE.includes('仅加载前 ${state.iconTruncation.shownCount} 项'), '横幅文案要带已加载项数');
   assert.ok(HTML.includes('id="iconItemsBanner"'), '横幅节点必须存在');
+});
+
 // ---------- 纯函数层与 Rust 同义（`settings-pure.js` 拆分后的三条锁） ----------
 //
 // 这些函数是 Rust 规则的 JS 镜像。此前混在 2100 行的 DOM 文件里，只能靠「读代码」保证
@@ -1152,5 +1154,4 @@ test('UI-4：:root 之外不得出现颜色字面量（hex / rgb / hsl）', () =
     if (m) offenders.push(`行 ${i + 1}: ${m[0]}`);
   });
   assert.deepEqual(offenders, [], `:root 之外出现颜色字面量：${offenders.join(', ')}`);
-});
 });
