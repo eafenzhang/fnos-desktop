@@ -1082,7 +1082,10 @@ test('UI-1：:root 之外不得出现 padding/margin/gap/border-radius 的 px �
   const offenders = [];
   body.split('\n').forEach((line, i) => {
     for (const prop of ['padding', 'margin', 'gap', 'border-radius']) {
-      const m = new RegExp(`\b${prop}\s*:\s*([^;{}]+);`).exec(line);
+      // 必须用**双反斜杠**。写成单反斜杠时模板字符串会把 `\b` 变成退格符、`\s` 变成
+      // 字面 `s`，正则再也匹配不到任何声明——测试恒绿（0 覆盖，不是「宽松」）。
+      // 这个 bug 是 2026-12-10 用变异测试发现的：把 var(--s-hair) 换成 7px 时它没红。
+      const m = new RegExp(`\\b${prop}\\s*:\\s*([^;{}]+);`).exec(line);
       if (!m) continue;
       for (const raw of m[1].matchAll(/(\d+(?:\.\d+)?)px/g)) {
         if (Number(raw[1]) !== 1) {
