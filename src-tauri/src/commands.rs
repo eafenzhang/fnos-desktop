@@ -4408,6 +4408,14 @@ pub fn on_page_event<R: Runtime>(
         return;
     }
     flog!("[fnos] 主窗口页面已加载: {url}");
+    // 注入引导：**必须在世代闸门之前**。
+    //
+    // 踩过的坑（2026-12-10 实机验证发现）：这里原本放在函数末尾，结果页内导航
+    // （从官网门户点进 NAS 的 `/login`）根本不走 `begin_load`，`load.phase` 早已是
+    // `Loaded` 而不是 `Loading`，下面那道世代闸门直接 return → 徽标永远不出现。
+    // 而「从门户进 NAS」恰恰是最需要这条提示的路径。
+    // 这段只依赖 (url, 配置)，与世代无关，放前面是语义正确的。
+    push_inject_hint(app, url);
     // 启动耗时（产品可见）：只记进程内**首篇**主窗口文档，重建/换页不重复记。
     // 首篇就是 WebView2 错误页时如实标「错误页」，不把失败算成加载完成。
     if load_failure_reason(url).is_some() {
@@ -4448,6 +4456,54 @@ pub fn on_page_event<R: Runtime>(
     flog!("[fnos] 页面 URL 未显示错误页，交由页面自检探针判定: {url}");
     if let Some(webview) = app.get_webview(MAIN_WINDOW) {
         let _ = webview.eval(LOAD_PROBE_JS);
+    }
+}
+
+/// 注入状态 → 标题栏徽标的推送判据（纯函数，可单测）。
+///
+/// 返回 `(show, reason)`；`reason` 直接决定标题栏文案：
+/// - `official-home`：官网根域（`fnos.net`）按设计不注入 → **不提示**（提示会误导）
+/// - `inject-disabled`：总开关关着 → 提示「未开启」，指向总开关
+/// - `unconfigured-origin`：闸门不认识这个 origin → 提示「未注入」，指向「为当前站点注入」
+/// - `injected`：已放行 → 不提示
+///
+/// 注意 `error_page` / 加载失败不在本函数职责内（那些有错误页自己的 UI）。
+fn inject_hint_state(cfg: &Config, url: &str) -> (bool, &'static str) {
+    if !cfg.shell.inject_enabled {
+        return (true, "inject-disabled");
+    }
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return (false, "injected");
+    };
+    let origin = parsed.origin().ascii_serialization();
+    // 官网根域：`https://fnos.net` 本身。它按设计不注入（上游签名正则要求前导点），
+    // 这是正常状态，不该报「未注入」让用户去折腾白名单。
+    if is_official_home_origin(&origin) {
+        return (false, "official-home");
+    }
+    if origin_allowed_by_gate(&shell_origins(cfg), &parsed) {
+        return (false, "injected");
+    }
+    (true, "unconfigured-origin")
+}
+
+/// 把注入引导状态推给标题栏（只在主窗口 `Finished` 时调用）。
+fn push_inject_hint<R: Runtime>(app: &AppHandle<R>, url: &str) {
+    let Some(titlebar) = app.get_webview(TITLEBAR_WEBVIEW) else {
+        return;
+    };
+    let cfg = current(app);
+    let (show, reason) = inject_hint_state(&cfg, url);
+    let origin = tauri::Url::parse(url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+    let payload = serde_json::json!({ "show": show, "reason": reason, "origin": origin });
+    let _ = titlebar.eval(format!(
+        "window.__FNOS_INJECT_HINT_SET__ && window.__FNOS_INJECT_HINT_SET__({payload});"
+    ));
+    if show {
+        flog!("[fnos] 注入未生效（{reason}）：{origin}");
     }
 }
 
@@ -8293,5 +8349,134 @@ mod tests {
                 before - after
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod inject_hint_tests {
+    use super::*;
+
+    /// 注入引导的判据：四种状态各一条，且**官网根域必须不提示**。
+    ///
+    /// 为什么官网单列：用户默认就停在 `https://fnos.net/`，那是「按设计不注入」的正常状态。
+    /// 若这里报「未注入」，每个新用户开箱就看到一个黄条，会去白名单里加 `fnos.net`——白加。
+    #[test]
+    fn inject_hint_distinguishes_the_four_states() {
+        // ① 总开关关着 → 提示「未开启」（优先级最高：开关关着时别的都不重要）
+        let mut cfg = Config::default();
+        cfg.shell.inject_enabled = false;
+        assert_eq!(
+            inject_hint_state(&cfg, "https://abc.fnos.net/"),
+            (true, "inject-disabled")
+        );
+
+        // ② 官网根域 → **不提示**（正常状态）
+        let cfg = Config::default();
+        assert_eq!(
+            inject_hint_state(&cfg, "https://fnos.net/"),
+            (false, "official-home")
+        );
+
+        // ③ 未配置的 LAN IP → 提示「未注入」（这正是用户报的那条路径）
+        assert_eq!(
+            inject_hint_state(&cfg, "http://192.168.31.76:5666/login"),
+            (true, "unconfigured-origin")
+        );
+
+        // ④ 已放行（域名族子域）→ 不提示
+        assert_eq!(
+            inject_hint_state(&cfg, "https://ea121314.fnos.net/"),
+            (false, "injected")
+        );
+
+        // ⑤ 加进白名单后不再提示（用户按引导操作后的结果）
+        let mut fixed = Config::default();
+        fixed.mods.enabled_origins = vec!["http://192.168.31.76:5666".into()];
+        assert_eq!(
+            inject_hint_state(&fixed, "http://192.168.31.76:5666/login"),
+            (false, "injected"),
+            "按提示开了「为当前站点注入」之后，徽标必须消失"
+        );
+
+        // ⑥ 配了 nasUrl 也一样（另一条用户可走的路）
+        let mut with_nas = Config::default();
+        with_nas.shell.nas_url = "http://192.168.31.76:5666".into();
+        assert_eq!(
+            inject_hint_state(&with_nas, "http://192.168.31.76:5666/"),
+            (false, "injected")
+        );
+    }
+
+    /// 回归锁：`push_inject_hint` 必须在**世代闸门之前**调用。
+    ///
+    /// 2026-12-10 实机踩过：放在函数末尾时，从官网门户点进 NAS 的页内导航不走
+    /// `begin_load`，`load.phase` 已是 `Loaded`，下面那道 `load.generation != generation
+    /// || load.phase != Loading` 直接 return → 徽标永不出现，而这条路径正是最需要提示的。
+    /// 这种位置错误不会被任何「判据测试」发现（判据函数本身是对的），只能锁源码顺序。
+    #[test]
+    fn inject_hint_is_pushed_before_the_generation_gate() {
+        let src = include_str!("commands.rs");
+        // 内联取函数体（`source_fn` 在另一个 test mod 里，这里用不上）。
+        let start = src.find("pub fn on_page_event").expect("on_page_event 必须存在");
+        // 从签名起找第一个顶格 `}`（函数结束）
+        let mut f = &src[start..];
+        if let Some(end) = f.find("
+}
+") {
+            f = &f[..end];
+        }
+        let hint = f.find("push_inject_hint(app, url)").expect(
+            "on_page_event 必须调用 push_inject_hint（否则徽标永不出现）");
+        let gate = f.find("load.generation != generation").expect(
+            "世代闸门必须存在（重建/自动重试的竞态保护）");
+        assert!(
+            hint < gate,
+            "push_inject_hint 必须在世代闸门**之前**：页内导航不走 begin_load，             放在闸门后会因 phase != Loading 直接 return，徽标永不出现"
+        );
+        // 也不能在 load_failure_reason 的失败分支之后（错误页有自己的 UI）
+        let fail_branch = f.find("if let Some(reason) = load_failure_reason(url)");
+        if let Some(fb) = fail_branch {
+            assert!(hint < fb, "push_inject_hint 不该在失败分支之后");
+        }
+    }
+
+    /// 徽标的三条契约：推送口存在、点击打开设置、`official-home` 绝不显示。
+    #[test]
+    fn inject_hint_ui_contract_is_locked() {
+        let js = include_str!("../../ui/settings/titlebar.js");
+        let html = include_str!("../../ui/settings/titlebar.html");
+        let css = include_str!("../../ui/settings/titlebar.css");
+
+        assert!(
+            js.contains("window.__FNOS_INJECT_HINT_SET__ = setInjectHint"),
+            "标题栏必须暴露推送口（宿主 eval 的唯一入口）"
+        );
+        assert!(
+            html.contains("id=\"injectHint\"") && html.contains("hidden"),
+            "徽标节点必须存在且默认隐藏（首次推送前不该闪）"
+        );
+        assert!(
+            js.contains("injectHint.addEventListener('click'"),
+            "点击徽标必须能打开设置窗（那是用户要改的地方）"
+        );
+        // 双击不算最大化：徽标在标题栏里，漏掉会被当成拖拽区
+        assert!(
+            js.contains(".inject-hint"),
+            "双击排除列表必须含 .inject-hint（否则点徽标会触发窗口最大化）"
+        );
+        // 文案要指向具体开关，不能只说「未注入」
+        assert!(
+            js.contains("为当前站点注入"),
+            "提示文案必须告诉用户打开哪个开关"
+        );
+        assert!(
+            js.contains("注入界面美化"),
+            "总开关关闭时的文案必须指向总开关"
+        );
+        // 样式必须走令牌（titlebar.css 的既有纪律）
+        assert!(
+            css.contains("--hint-bg") && css.contains("--hint-border"),
+            "徽标颜色必须走 :root 令牌"
+        );
     }
 }

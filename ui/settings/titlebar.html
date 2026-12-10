@@ -22,6 +22,12 @@
   <div class="bar-sep" aria-hidden="true"></div>
   <button id="newTab" class="new-tab" data-action="tab-new" title="新建标签页">+</button>
   <div class="drag-fill" data-tauri-drag-region></div>
+  <!-- 注入未生效时的常驻提示（不是 toast）：用户从门户经 FN Connect 进到自己的 NAS、
+       或直接访问内网 IP 时，闸门按设计不放行未配置的 origin，页面保持原生样式却没有任何
+       说明。这个徽标是唯一能告诉用户「为什么不生效 + 怎么开」的地方。
+       点击 = 打开设置窗（与「新版本」徽标同一交互）。 -->
+  <button id="injectHint" class="inject-hint" hidden
+          title="当前站点未注入界面美化">未注入</button>
   <button id="updateBadge" class="update-badge" hidden title="有新版本">新版本</button>
   <div id="controls" class="controls"></div>
 </div>
