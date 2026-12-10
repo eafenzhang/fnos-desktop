@@ -4195,14 +4195,24 @@ fn startup_timing_message(ms: u128, outcome: &str) -> String {
 /// 没有起点时的固定文案：写「未完成」，绝不编一个毫秒数出来。
 const STARTUP_TIMING_NO_START: &str = "[fnos] 启动耗时 未完成（进程启动时刻未记录）";
 
-/// 当前所有 **WebView2 渲染进程**（`msedgewebview2.exe`）的 Working Set 合计（MB，取整）。
+/// 当前**属于本应用**的 WebView2 渲染进程（`msedgewebview2.exe`）的 Working Set 合计（MB，取整）。
 ///
 /// 用途：PT-3 的内存埋点——休眠前 / 休眠完成各打一行，两行相减就是「休眠释放了多少」。
 /// 目标是**相对变化**（≥30%），所以只报一个可比的数字，不试图归因到单个标签：
 /// WebView2 的渲染进程可能被多个标签共享（同源同站点会合并），按标签拆分反而会给出
 /// 看起来精确、实际错误的数字。
 ///
-/// **必须按进程名过滤**：只按 pid 求和会把整台机器的所有进程都算进来（数字看着像、语义全错）。
+/// **两道筛选，缺一不可**（2026-12-10 实测踩过）：
+/// 1. 进程名必须是 `msedgewebview2.exe`——只按 pid 求和会把整台机器的所有进程算进来。
+/// 2. **进程树必须挂在本应用下面**——机器上任何别的 WebView2 宿主（GameViewer、
+///    Edge 的 WebView、别的 Electron 壳）都有自己的 `msedgewebview2.exe` 森林。
+///    实测：只做筛选 1 时读到 931 MB，其中约 325 MB 属于 GameViewer；一个标签休眠
+///    只释放几十 MB，被别人的几百 MB 完全淹没，两行数字一模一样（931 / 931），
+///    看上去像「休眠无效」，其实是**测量污染**。
+///
+/// 判据取「向上追父进程链，能追到本进程 pid」——WebView2 的宿主进程由本应用直接创建，
+/// 渲染/GPU/utility 子进程再挂到宿主下，所以整棵树都能追到。
+/// 追链深度上限 6（`fnos-desktop → msedgewebview2 → renderer`，实测 2–3 层足够）。
 /// 拿不到（非 Windows / 查询失败 / 一个都没找到）时返回 `None`，日志里写「未取到」——
 /// 不写 0，0 会被当成「内存已经降到零」这种错误结论。
 #[cfg(windows)]
@@ -4221,6 +4231,54 @@ fn renderer_working_set_mb() -> Option<u64> {
     // 进程数上限：一屏标签最多 24 个，加上共享的渲染/GPU/utility 进程，512 个足够；
     // 超出的部分不追（宁可少报，不为了完整而无限增长）。
     const MAX_PIDS: usize = 512;
+    /// 向上追父进程的最大层数：`fnos-desktop → msedgewebview2 → renderer`，实测 2–3 层。
+    const MAX_PARENT_DEPTH: usize = 6;
+
+    let own_pid = std::process::id();
+
+    /// 某个 pid 的父进程（取不到给 0）。
+    fn parent_of(pid: u32) -> u32 {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        // Toolhelp 快照是最省事的方式（NtQueryInformationProcess 要手写 NTSTATUS）。
+        // SAFETY：快照句柄失败返回 INVALID_HANDLE_VALUE；成功后一定 CloseHandle。
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return 0;
+        }
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut cur = unsafe { Process32FirstW(snap, &mut entry) };
+        while cur != 0 {
+            if entry.th32ProcessID == pid {
+                let ppid = entry.th32ParentProcessID;
+                unsafe { CloseHandle(snap) };
+                return ppid;
+            }
+            cur = unsafe { Process32NextW(snap, &mut entry) };
+        }
+        unsafe { CloseHandle(snap) };
+        0
+    }
+
+    /// 这个 pid 是否挂在本进程下面（沿父链向上，最多 [`MAX_PARENT_DEPTH`] 层）。
+    fn belongs_to_us(pid: u32, own: u32) -> bool {
+        let mut cur = pid;
+        for _ in 0..MAX_PARENT_DEPTH {
+            let p = parent_of(cur);
+            if p == 0 {
+                return false;
+            }
+            if p == own {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    }
 
     let mut pids = [0u32; MAX_PIDS];
     let mut needed: u32 = 0;
@@ -4265,6 +4323,18 @@ fn renderer_working_set_mb() -> Option<u64> {
         };
         if !is_target {
             unsafe { CloseHandle(handle) };
+            continue;
+        }
+        // 第二道筛选：必须挂在本应用下面。机器上别的 WebView2 宿主（GameViewer、
+        // Edge 的 WebView、别的 Electron 壳）各有一窝 msedgewebview2.exe，
+        // 混进来会把 30% 的下降淹成「两行一模一样」。
+        unsafe { CloseHandle(handle) };
+        if !belongs_to_us(pid, own_pid) {
+            continue;
+        }
+        // 重新开句柄取内存计数（上面为了取名字已经关掉了，避免忘记释放的分支）。
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             continue;
         }
         // Working Set 走 PROCESS_MEMORY_COUNTERS_EX（`_EX` 里有 PrivateUsage；
@@ -8100,6 +8170,42 @@ mod tests {
         // 平台判定函数存在（非 Windows 返回 None，而不是编译不过）
         #[cfg(not(windows))]
         assert!(renderer_working_set_mb().is_none());
+    }
+
+    /// 内存埋点的**进程树过滤**不能退化回「只按 exe 名筛」。
+    ///
+    /// 2026-12-10 实测教训：只按 exe 名过滤时，机器上别的 WebView2 宿主
+    /// （GameViewer 等）的进程森林会混进来约 180 MB；一个标签休眠只释放几十 MB，
+    /// 被别人的几百 MB 淹没 → 休眠前后读到**一模一样的 931 MB**，看上去像「休眠无效」。
+    /// 这种退化不会让任何测试变红（函数照样返回 Some(数字)），只能靠源码级锁挡住。
+    #[test]
+    fn working_set_counts_only_our_own_process_tree() {
+        let src = include_str!("commands.rs");
+        let f = source_fn(src, "fn renderer_working_set_mb");
+        // 必须真的**调用**过滤并 continue 跳过，不能只是定义了函数却没调用——
+        // 「定义还在、调用被删」是最容易发生的退化（变异测试确认过：
+        // 只检查 contains("belongs_to_us") 时，删掉调用点仍然绿）。
+        let call = "belongs_to_us(pid, own_pid)";
+        let call_at = f.find(call).expect(
+            "内存统计必须真的调用 belongs_to_us（只定义不调用 = 过滤失效）");
+        assert!(
+            f[call_at..].contains("continue"),
+            "调用 belongs_to_us 之后必须 continue 跳过，否则过滤形同虚设"
+        );
+        assert!(
+            f.contains("let own_pid = std::process::id()"),
+            "own_pid 必须取自当前进程，不能是常量"
+        );
+        // Toolhelp 快照是追父链的实现手段；换实现可以，但不能没有追父链
+        assert!(
+            src.contains("TH32CS_SNAPPROCESS") && src.contains("th32ParentProcessID"),
+            "追父链必须真的读 ParentProcessID"
+        );
+        // 深度上限必须存在（否则父链成环时会死循环）
+        assert!(
+            src.contains("MAX_PARENT_DEPTH"),
+            "追父链必须有深度上限（父链异常时会死循环）"
+        );
     }
 
 
