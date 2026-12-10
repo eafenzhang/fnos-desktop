@@ -333,7 +333,10 @@ test('视觉：颜色只在 :root 变量里，正文对比度不低于 AA 4.5:1'
   const CSS = read('../ui/settings/settings.css');
   const root = CSS.match(/:root\s*\{([\s\S]*?)\n\}/);
   assert.ok(root, ':root 颜色/刻度 token 块必须存在');
-  const outside = CSS.replace(root[0], '');
+  // 先剥注释再扫：注释里提到色值是在解释「为什么用这个 color token」
+  // （例如「--accent #4462f5 在 card 上 3.68:1」），它不是渲染用的硬编码。
+  // 不剥注释会把说明文字当成违规——那是测试的缺陷，不是样式的。
+  const outside = CSS.replace(root[0], '').replace(/\/\*[\s\S]*?\*\//g, '');
   assert.ok(!/#[0-9a-f]{3,8}\b/i.test(outside), '色值不得写死在 :root 之外');
   assert.ok(!/rgba?\(/.test(outside), 'rgba() 不得写死在 :root 之外');
 
@@ -1114,33 +1117,104 @@ test('UI-1：:root 里的刻度变量必须是 4 的倍数（具名例外除外�
   assert.deepEqual(offenders, [], `刻度量必须是 4 的倍数：${offenders.join(', ')}`);
 });
 
-test('UI-2：card-head 尚未实现（未完成的验收项，不是已完成）', () => {
-  // 这条**刻意**断言「未实现」，而不是把缺陷写成契约。
+test('UI-2：每张设置卡片都有可读的标题行（card-head 标题 + 一句说明）', () => {
+  // 三轴清单 UI-2：卡片首行是「标题 + 说明」，否则同一分页里十几行开关连成一串
+  // （通用页曾经 13 行没有分组），用户看不出哪几行是一组。
   //
-  // 三轴清单 UI-2 要求「每个 .card 首行是 .card-head（标题 + 一句说明）」。
-  // 现状：settings.html / settings.css / settings-page.js 三处都没有 card-head
-  //       （10 张卡片都是 `<div class="card">` 直接跟 `.row` 平铺）。
-  //
-  // 为什么不本轮补上：这是**视觉重设计**（要把每张卡片的首行提升成标题层、
-  //   决定分区名、调整间距层次），而本机提权导致 WebView2 建窗返回 0x80070005，
-  //   起不了 GUI —— 改完无法验证视觉。在无法验证的环境里做纯视觉改动，
-  //   等于把「看起来对」当成「验证过」，比不做更糟。
-  //
-  // 这条断言的作用：将来谁实现 UI-2，这里会**变红**并提醒他把本条改成
-  //   「每个 card 都有 card-head」的真实验收（判定标准见三轴清单 §2 UI-2）。
+  // 判定只认结构，不认像素——本机虽然有 GUI，但「标题好不好看」不是机器能判的；
+  // 机器能判的是：每张卡片都有标题、标题非空、且说明非空。
   const html = read('../ui/settings/settings.html');
-  const css = read('../ui/settings/settings.css');
-  assert.equal(
-    (html.match(/card-head/g) || []).length, 0,
-    'UI-2 已实现：请把本条改成「每个 card 都必须有 card-head」的正向断言'
-  );
-  assert.equal(
-    (css.match(/\.card-head/g) || []).length, 0,
-    'UI-2 已实现（CSS 侧）：同上下调本条'
-  );
-  // 同时钉住「现在的卡片数」，让实现者知道要覆盖多少张
   const cards = [...html.matchAll(/<div class="card"[^>]*>/g)];
-  assert.equal(cards.length, 10, `卡片数变了（${cards.length}），实现 UI-2 时要一并覆盖`);
+  assert.ok(cards.length >= 10, `卡片数异常：${cards.length}`);
+
+  const offenders = [];
+  cards.forEach((card, i) => {
+    // 卡片内第一个子元素必须是 card-head
+    const rest = html.slice(card.index + card[0].length);
+    const nextTag = rest.match(/<div class="([^"]+)"/);
+    if (!nextTag || !nextTag[1].split(/\s+/).includes('card-head')) {
+      offenders.push(`第 ${i + 1} 张卡片首个子元素不是 card-head`);
+      return;
+    }
+    // card-head 内必须有非空标题与说明
+    const headBlock = rest.slice(nextTag.index);
+    const headEnd = headBlock.indexOf('</div>');
+    const headHtml = headBlock.slice(0, headEnd);
+    const title = (headHtml.match(/card-head-title">([^<]*)</) || [])[1];
+    const desc = (headHtml.match(/card-head-desc">([^<]*)</) || [])[1];
+    if (!title || !title.trim()) offenders.push(`第 ${i + 1} 张卡片缺少 card-head-title`);
+    if (!desc || !desc.trim()) offenders.push(`第 ${i + 1} 张卡片缺少 card-head-desc`);
+  });
+  assert.deepEqual(offenders, [], offenders.join('\n'));
+});
+
+test('UI-2：card-head 样式走令牌（没有新增 px / 颜色字面量）', () => {
+  // 新加的样式必须守同一条 UI-1/UI-4 纪律——不然「补 UI-2」会顺手把刻度弄坏。
+  // UI-1 / UI-4 的全量扫描已经覆盖了，这里额外钉住 card-head 的三条关键属性存在，
+  // 防止有人为了「看起来更明显」直接写死颜色。
+  const css = read('../ui/settings/settings.css');
+  const block = css.match(/\.card-head\s*\{[^}]*\}/);
+  assert.ok(block, 'settings.css 必须有 .card-head 规则');
+  assert.ok(/\.card-head-title\s*\{/.test(css), '必须有 .card-head-title 规则');
+  assert.ok(/\.card-head-desc\s*\{/.test(css), '必须有 .card-head-desc 规则');
+});
+
+test('UI-3：禁用控件把原因写成行内可见提示并用 aria-describedby 关联', () => {
+  // 三轴清单 UI-3：禁用态必须说清「为什么」。原先只写 title（鼠标悬停才出现），
+  // 键盘用户与读屏软件都拿不到原因。现在要求：
+  //   · 在控件所在 .row 里渲染 .row-hint（行内可见）；
+  //   · 用 aria-describedby 指过去（读屏能念）；
+  //   · 解除禁用时清干净（不留孤儿节点 / 悬空 id）。
+  const page = read('../ui/settings/settings-page.js');
+  // 切片必须精确到函数体结束——从函数名切到文件末尾会把后面的
+  // `main.querySelector('.row-hint.channel')`（白名单提示，作者手写）也算进来，
+  // 造成「实现是对的、断言却报错」的假失败。
+  const sliceFn = (src, name) => {
+    const i = src.indexOf(`function ${name}`);
+    assert.ok(i >= 0, `找不到 ${name}`);
+    // 从 i 开始做花括号配平，取到配平为止
+    let depth = 0, started = false;
+    for (let j = i; j < src.length; j += 1) {
+      if (src[j] === '{') { depth += 1; started = true; } else if (src[j] === '}') {
+        depth -= 1;
+        if (started && depth === 0) return src.slice(i, j + 1);
+      }
+    }
+    assert.fail(`${name} 花括号不配平`);
+  };
+  const mark = sliceFn(page, 'markConfigDisabled');
+  const unmark = sliceFn(page, 'unmarkConfigDisabled');
+  assert.ok(mark.includes("createElement('p')"), '必须真的创建行内提示节点');
+  assert.ok(mark.includes("'row-hint'"), '行内提示必须复用 .row-hint 样式');
+  // 必须是**设置**（setAttribute），不是只读（getAttribute）——只读不算关联。
+  assert.ok(mark.includes("setAttribute('aria-describedby'"),
+    '必须真的写入 aria-describedby（只有 getAttribute 读它不算）');
+  assert.ok(mark.includes('data-control-reason-for'), '插入的节点必须可识别（便于精确清理）');
+  assert.ok(unmark.includes('remove()'), '解除禁用必须删除行内提示');
+  assert.ok(unmark.includes('aria-describedby'), '解除时必须摘掉 aria-describedby');
+  // 只动自己的节点：不能 querySelector 到作者手写的 .row-hint 去删
+  assert.ok(!/querySelector\(['"]\.row-hint/.test(unmark),
+    '解除时不得按 .row-hint 泛匹配（会误删作者手写的提示）');
+});
+
+test('UI-5：四类缺环控件都有 :focus-visible 焦点环', () => {
+  // 三轴清单 UI-5：所有可交互元素都要有可见焦点环。原先只有 nav-item / switch /
+  // btn / link-btn 四类；input / textarea(.input.code) / segmented / swatch 只有
+  // `.input:focus` 的边框变色（1px 变色在深底上几乎看不见）。
+  const css = read('../ui/settings/settings.css');
+  const ring = css.match(/[^}]*:focus-visible[^{]*\{[^}]*outline:[^}]*\}/g) || [];
+  const joined = ring.join('\n');
+  for (const sel of ['.input:focus-visible', '.input.code:focus-visible',
+                     '.segmented button:focus-visible', '.swatch:focus-visible',
+                     '.swatch-custom:focus-visible']) {
+    assert.ok(joined.includes(sel), `缺少焦点环：${sel}`);
+  }
+  // 焦点环必须「2px + solid + accent」三者齐全。只测 outline 关键字存在不够：
+  // `outline: 1px solid var(--line)` 也含 outline，但那是几乎看不见的淡环。
+  for (const decl of joined.match(/outline:\s*[^;]+;/g) || []) {
+    assert.match(decl, /outline:\s*2px\s+solid\s+var\(--accent\)/,
+      `焦点环必须是 2px solid var(--accent)，实为：${decl.trim()}`);
+  }
 });
 
 test('UI-4：:root 之外不得出现颜色字面量（hex / rgb / hsl）', () => {

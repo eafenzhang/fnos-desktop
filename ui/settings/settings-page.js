@@ -265,20 +265,69 @@ export function siteToggleState(config, siteOrigin, configError) {
   return { disabled: false, reason: '' };
 }
 
-/** 打上禁用语义：`aria-disabled` + 悬停可读的原因（不覆盖作者自己写的 title）。 */
+/** 打上禁用语义：`aria-disabled` + 行内可见原因 + `aria-describedby` 指过去。
+ *
+ * UI-3：原先只写 `title`（鼠标悬停才出现），键盘用户与读屏软件都拿不到原因。
+ * 现在把原因渲染成控件所在 `.row` 里的一个 `.row-hint`（复用既有样式），
+ * 并用 `aria-describedby` 关联——读屏会在控件上朗读，键盘 Tab 到也能看见。
+ *
+ * 两条纪律：
+ * - **只动我们自己插的节点**：用 `data-control-reason-for` 标记，解除时精确删除，
+ *   不碰作者手写的 `.row-hint`（例如证书提示、白名单警告）。
+ * - 没有 `.row` 祖先时退回 `title`，不静默丢失信息。
+ */
 function markConfigDisabled(el, reason = CONFIG_DISABLED_REASON) {
   el.setAttribute('aria-disabled', 'true');
   const own = el.dataset ? el.dataset.controlReason : '';
   if (!el.title || el.title === own) el.title = reason;
   if (el.dataset) el.dataset.controlReason = reason;
+
+  const row = el.closest ? el.closest('.row') : null;
+  const main = row ? row.querySelector('.row-main') : null;
+  if (!main) return; // 没有行结构（或测试假 DOM 没实现 closest）：title 兜底
+
+  let hint = main.querySelector('[data-control-reason-for]');
+  if (!hint) {
+    hint = el.ownerDocument.createElement('p');
+    hint.className = 'row-hint';
+    hint.setAttribute('data-control-reason-for', '');
+    hint.setAttribute('role', 'note');
+    main.appendChild(hint);
+  }
+  hint.textContent = reason;
+
+  // 让读屏能关联：id 必须唯一，用控件已有的 id 或按 data-patch 生成。
+  if (!hint.id) {
+    const base = el.id || String(el.getAttribute('data-patch') || 'ctrl')
+      .replace(/[^\w-]/g, '-');
+    hint.id = `reason-${base}`;
+  }
+  const ids = String(el.getAttribute('aria-describedby') || '')
+    .split(/\s+/).filter(Boolean);
+  if (!ids.includes(hint.id)) {
+    ids.push(hint.id);
+    el.setAttribute('aria-describedby', ids.join(' '));
+  }
 }
 
-/** 解除禁用语义（只清理我们自己写过的 aria 与 title）。 */
+/** 解除禁用语义（只清理我们自己写过的 aria / title / 行内提示）。 */
 function unmarkConfigDisabled(el) {
   el.removeAttribute('aria-disabled');
   const own = el.dataset ? el.dataset.controlReason : '';
   if (own && el.title === own) el.removeAttribute('title');
   if (el.dataset) delete el.dataset.controlReason;
+
+  const row = el.closest ? el.closest('.row') : null;
+  const main = row ? row.querySelector('.row-main') : null;
+  const hint = main ? main.querySelector('[data-control-reason-for]') : null;
+  if (hint) {
+    const ids = String(el.getAttribute('aria-describedby') || '')
+      .split(/\s+/).filter(Boolean)
+      .filter((id) => id !== hint.id);
+    if (ids.length) el.setAttribute('aria-describedby', ids.join(' '));
+    else el.removeAttribute('aria-describedby');
+    hint.remove();
+  }
 }
 
 /**
