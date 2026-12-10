@@ -123,6 +123,7 @@ export const KEY_CHANNELS = {
   'shell.closeToTray': 'now',
   'shell.dockAutoHide': 'now',
   'shell.keepAliveMinutes': 'now',
+  'shell.autoSuspendMinutes': 'next-launch',
   'shell.updateMirrorPrefix': 'now',
   'shell.updateProxy': 'now',
   'shell.ignoreCertificateErrors': 'restart',
@@ -1156,6 +1157,17 @@ export function renderNasProfiles() {
     acctBtn.title = '记下这台 NAS 上次用的账号名（不保存密码）';
     acctBtn.addEventListener('click', () => { editProfileAccount(index); });
     controls.appendChild(acctBtn);
+    // 独立登录（多账号隔离）：给这条地址一个专属 WebView2 数据目录，
+    // 于是同一 host 的不同账号各有一套 cookie，切换地址簿 = 切换账号。
+    const isoBtn = doc.createElement('button');
+    isoBtn.className = 'btn';
+    isoBtn.type = 'button';
+    isoBtn.textContent = profile.profileDir ? '独立登录 ✓' : '独立登录';
+    isoBtn.title = profile.profileDir
+      ? `已启用（目录 profiles/${profile.profileDir}）。再点一次关闭。`
+      : '为这个地址单独保存一份登录态（同 host 多账号时用）';
+    isoBtn.addEventListener('click', () => { toggleProfileIsolation(index); });
+    controls.appendChild(isoBtn);
     const del = doc.createElement('button');
     del.className = 'btn danger';
     del.type = 'button';
@@ -1195,6 +1207,40 @@ async function removeNasProfile(index) {
  * 一个纯文本的单字段编辑不值得引入一套模态框（还要处理焦点陷阱/Esc/遮罩）。
  * 输入会经 config.rs 的 sanitize（去控制字符、截断 64 字符），落盘前不再额外处理。
  */
+/**
+ * 切换某条地址的「独立登录」（多账号隔离）。
+ *
+ * 开启时自动生成目录名（host + 序号），用户不用自己起名——这个名字会拼进文件系统路径，
+ * 让用户填等于把路径校验责任交给他。关闭时清空，回到共享默认目录。
+ * 两种改动都需要重建主窗口才生效（dataDirectory 只能在建 Webview 时指定）。
+ */
+async function toggleProfileIsolation(index) {
+  const profiles = currentNasProfiles();
+  const profile = profiles[index];
+  if (!profile) return;
+  let next;
+  if (profile.profileDir) {
+    next = '';
+  } else {
+    // 目录名只允许 [A-Za-z0-9_-]（与 config.rs 的过滤一致），用 host + 序号保证唯一。
+    const host = String(nasProfileNameFromUrl(profile.url) || 'nas')
+      .replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || 'nas';
+    let n = 1;
+    const used = new Set(profiles.map((p) => p.profileDir).filter(Boolean));
+    let name = `${host}-${n}`;
+    while (used.has(name)) {
+      n += 1;
+      name = `${host}-${n}`;
+    }
+    next = name;
+  }
+  profiles[index] = { ...profile, profileDir: next };
+  await saveNasProfiles(profiles);
+  notice(next
+    ? '已启用独立登录：重启后这个地址会使用单独的数据目录（各账号 cookie 互不覆盖）'
+    : '已关闭独立登录：重启后回到共享数据目录');
+}
+
 async function editProfileAccount(index) {
   const profiles = currentNasProfiles();
   const profile = profiles[index];

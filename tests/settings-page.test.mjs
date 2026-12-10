@@ -804,6 +804,8 @@ const EXPECTED_CHANNELS = {
   'shell.closeToTray': 'now',
   'shell.dockAutoHide': 'now',
   'shell.keepAliveMinutes': 'now',
+  // 2026-12-10：后台标签自动休眠（扫描线程在启动时按配置起，改值需重启）
+  'shell.autoSuspendMinutes': 'next-launch',
   'shell.updateMirrorPrefix': 'now',
   'shell.updateProxy': 'now',
   'shell.ignoreCertificateErrors': 'restart',
@@ -817,14 +819,16 @@ const EXPECTED_CHANNELS = {
   'shell.window': 'persisted',
 };
 
-test('生效通道：KEY_CHANNELS 覆盖契约 47 键，逐键一致', () => {
-  assert.equal(Object.keys(page.KEY_CHANNELS).length, 47, '必须登记 47 个键');
+test('生效通道：KEY_CHANNELS 覆盖契约 47 键 + 自动休眠，逐键一致', () => {
+  assert.equal(Object.keys(page.KEY_CHANNELS).length, 48,
+    '必须登记 48 个键（契约 §2 的 47 + 2026-12-10 新增的后台标签自动休眠）');
   assert.deepEqual(page.KEY_CHANNELS, EXPECTED_CHANNELS, '镜像表必须与契约 §2 逐键一致');
   const counts = {};
   for (const ch of Object.values(EXPECTED_CHANNELS)) counts[ch] = (counts[ch] || 0) + 1;
   assert.deepEqual(counts, {
-    now: 29, reload: 6, restart: 3, 'next-launch': 4, 'next-document': 1, persisted: 4,
-  }, '通道计数必须与契约 §2 一致');
+    // next-launch 从 4 变 5：新增的后台标签自动休眠（扫描线程在启动时按配置起）。
+    now: 29, reload: 6, restart: 3, 'next-launch': 5, 'next-document': 1, persisted: 4,
+  }, '通道计数必须与契约 §2 一致（+ 自动休眠 1 键）');
 });
 
 test('生效通道：五类各取真实键，文案与按钮符合契约 §5', () => {
@@ -858,7 +862,7 @@ test('生效通道：now 不出徽标，「立即重启」只对 restart 出现'
 
 test('生效通道：有控件的键必须登记且不是仅持久化', () => {
   const keys = [...new Set([...HTML.matchAll(/data-patch="([^"]+)"/g)].map((m) => m[1]))];
-  assert.equal(keys.length, 35, 'data-patch 应仍是 35 个键');
+  assert.equal(keys.length, 36, 'data-patch 应为 36 个键（含后台标签自动休眠）');
   for (const key of keys) {
     assert.ok(page.KEY_CHANNELS[key], `${key} 有控件但没登记通道`);
     assert.notEqual(page.KEY_CHANNELS[key], 'persisted', `${key} 有控件却是仅持久化`);

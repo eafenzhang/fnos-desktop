@@ -246,6 +246,14 @@ pub struct AppState {
     /// 见 [`KEY_COOLDOWN_MS`]：页面（任何页面）都写得动 `document.title`，这条通道必须假设
     /// 会被刷屏，所以每条命令在执行前先做一次 CAS 冷却——不取任何 Mutex。
     pub last_key_at: KeyClock,
+    /// 每个标签**最近一次成为激活标签**的时刻（Unix 毫秒）。
+    ///
+    /// 用途：`shell.autoSuspendMinutes > 0` 时，后台线程据此判断「这个标签闲置够久了」，
+    /// 超过阈值就 `TrySuspend`。键是标签 label，值是时刻。
+    ///
+    /// 为什么要单独记账而不是用「最后一次收到标题」：后台标签的标题可能因为未读计数、
+    /// 播放进度频繁变化，那样永远算不出「闲置」。切标签是唯一的用户意图信号。
+    pub tab_last_active: Mutex<std::collections::HashMap<String, u64>>,
     /// 上次推给标题栏的最大化状态：`0` = 未知（建窗/重建后必须重推）、`1` = 否、`2` = 是。
     ///
     /// 拖拽缩放期间 `Resized` 会高频到来，`window.is_maximized()` 很便宜，但每次 eval 标题栏
@@ -947,6 +955,29 @@ pub fn init_script_wrapped_cached<R: Runtime>(
     wrap_cached(&state.init_script_wrapped, &fingerprint, &origins, &script)
 }
 
+/// 当前地址对应的独立 WebView2 数据目录（`None` = 用默认目录）。
+///
+/// 判据：`nasUrl`（或解析出的主地址）命中地址簿里某个带 `profile_dir` 的条目。
+/// 目录落在 `%LOCALAPPDATA%\com.fnos.desktop\profiles\<profile_dir>`，与默认目录
+/// （`%LOCALAPPDATA%\com.fnos.desktop\EBWebView`）并列、互不覆盖。
+///
+/// 只做**前缀安全**的拼接：`profile_dir` 已在 `normalize` 里过滤成 `[A-Za-z0-9_-]`，
+/// 这里再挡一次空串（防「有字段但值为空」被当成 `profiles\` 传入）。
+fn active_profile_data_dir(cfg: &Config) -> Option<std::path::PathBuf> {
+    let target = crate::config::parse_web_url(&cfg.shell.nas_url)
+        .or_else(|| crate::config::parse_web_url(cfg.shell.home_url_or_default()));
+    let target_origin = target.map(|u| u.origin().ascii_serialization())?;
+    let profile = cfg.shell.nas_profiles.iter().find(|p| {
+        !p.profile_dir.is_empty()
+            && crate::config::parse_web_url(&p.url)
+                .map(|u| u.origin().ascii_serialization())
+                .as_deref()
+                == Some(target_origin.as_str())
+    })?;
+    let base = crate::paths::config_dir().join("profiles");
+    Some(base.join(&profile.profile_dir))
+}
+
 /// 建主窗口：**首次启动与重建共用同一份定义**（地址、几何、注入载荷、标题跟随页面、加载日志）。
 /// gap (a)：`inject_enabled=false` 时 `build_init_script` 返回空串，此时**不注册**空脚本
 /// ——「关掉注入」在 WebView2 里不留任何已注册脚本，这是「取消勾选能真正停掉注入」的前提。
@@ -1062,6 +1093,14 @@ fn build_main_window_with<R: Runtime>(
     // `capabilities/remote-deny.json`。
     let script = init_script_wrapped_cached(app, cfg);
     let mut main_webview = tab_webview_builder(MAIN_WINDOW, url.clone(), app, Some(generation));
+    // 多账号隔离（2026-12-10）：当前地址在地址簿里带了 `profileDir` 时，主窗口用那个
+    // 独立的数据目录——同一 host 的不同账号因此各有一套 cookie，切换地址簿即切换账号。
+    // 空 profileDir（默认/老配置）时不设，走 WebView2 默认目录，行为与以前完全一致。
+    // 实测：给单个 Webview 传 data_directory **不会**触发 0x8007139F（那只在环境**选项**
+    // 不一致时发生，见 README 的证书/代理说明）。
+    if let Some(dir) = active_profile_data_dir(cfg) {
+        main_webview = main_webview.data_directory(dir);
+    }
     if !script.is_empty() {
         // gap (a)：`inject_enabled=false` 时 `build_init_script` 返回空串，此时**不注册**
         // 空脚本——「取消勾选能真正停掉注入」的前提。
@@ -2471,6 +2510,14 @@ fn activate_tab<R: Runtime>(app: &AppHandle<R>, label: &str) {
         }
         tabs.active = target.clone();
     }
+    // 记下「这个标签刚被激活」——自动休眠靠它算闲置时长（见 `tab_last_active`）。
+    // 放在激活流程里而不是标题回调里：切标签是唯一的用户意图信号，后台标签的标题
+    // 会因未读计数/播放进度频繁变化，拿它当「活跃」永远算不出闲置。
+    app.state::<AppState>()
+        .tab_last_active
+        .lock()
+        .unwrap()
+        .insert(target.clone(), now_unix_ms());
     let window = match app.get_window(MAIN_WINDOW) {
         Some(w) => w,
         None => return,
@@ -5857,6 +5904,7 @@ pub fn save_and_install_state<R: Runtime>(
         init_script: Mutex::new(None),
         init_script_wrapped: Mutex::new(None),
         last_key_at: AtomicU64::new(0),
+        tab_last_active: Mutex::new(std::collections::HashMap::new()),
         last_maximized: AtomicU8::new(0),
         last_title_log: AtomicU64::new(0),
         update: Mutex::new(crate::updater::UpdateStatus::default()),
@@ -6408,22 +6456,24 @@ mod tests {
         assert!(!body.contains("\"homeUrl\":") && !body.contains("\"nasUrl\":"));
     }
 
-    /// L7：`NextLaunch` 的 4 个键都在启动路径上被真的读过（`main.rs` 的 setup，或
+    /// L7：`NextLaunch` 的键都在启动路径上被真的读过（`main.rs` 的 setup，或
     /// `commands.rs` 的会话恢复）。防「标了下次启动、其实谁都不读」。
     #[test]
     fn next_launch_keys_are_read_on_the_startup_path() {
-        const NEXT_LAUNCH_KEYS: [&str; 4] = [
+        const NEXT_LAUNCH_KEYS: [&str; 5] = [
             "shell.restoreTabs",
             "shell.startMinimized",
             "shell.autoCheckUpdates",
             "shell.autoStart",
+            // 2026-12-10：自动休眠的扫描线程在 setup 里按配置决定是否启动，改值需重启。
+            "shell.autoSuspendMinutes",
         ];
         let mut expect = NEXT_LAUNCH_KEYS.to_vec();
         expect.sort_unstable();
         assert_eq!(
             keys_of(crate::config::ApplyChannel::NextLaunch),
             expect,
-            "「下次启动」只能有这四项"
+            "「下次启动」只能有这五项（新增项必须同时更新本表）"
         );
 
         let main_rs = include_str!("main.rs");
@@ -8744,6 +8794,325 @@ mod remember_origin_tests {
         assert!(
             ro < ro_err && ro_err < save,
             "顺序必须是：判只读 → 拒绝 → 写盘（实为 ro={ro} err={ro_err} save={save}）"
+        );
+    }
+}
+
+// ---------- 后台标签自动休眠（2026-12-10，用户要求） ----------
+//
+// 背景：每个标签是完整 WebView2 实例（实测 4 标签 758 MB / 10 个进程），而休眠此前只能
+// 手动（标签右键菜单）。用户开十几个标签后不会逐个去休眠，于是内存一直涨。
+//
+// 设计取舍：
+// - **只在配置 > 0 时启动线程**，配置为 0（默认）时进程里没有任何常驻计时器；
+// - 每 30 秒扫一次（不是每分钟：阈值单位是分钟，30 秒的扫描粒度足够，且开销可忽略）；
+// - 只休眠 `tab-*` 且**非激活**且**未休眠**的标签，闲置时长按 `tab_last_active` 算
+//   （切标签的时刻；不是标题变化）；
+// - 复用 `tab_suspend` 的全部前置检查（它已经挡住了 main / titlebar / 当前标签 / 已休眠），
+//   不另写一套判据——两套判据迟早会分叉。
+
+/// 扫描一次：把闲置超阈值的后台标签休眠掉。返回本次休眠的标签数（供日志与单测）。
+///
+/// 抽成独立函数是为了能用假数据单测判据（`should_auto_suspend`），
+/// 不必真的起一个窗口。
+pub fn auto_suspend_sweep<R: Runtime>(app: &AppHandle<R>, now_ms: u64) -> usize {
+    let cfg = current(app);
+    let minutes = cfg.shell.auto_suspend_minutes;
+    if minutes == 0 {
+        return 0;
+    }
+    let threshold_ms = u64::from(minutes) * 60_000;
+    let (candidates, active) = {
+        let state = app.state::<AppState>();
+        let tabs = state.tabs.lock().unwrap();
+        let active = tabs.active.clone();
+        let order = tabs.order.clone();
+        let last = state.tab_last_active.lock().unwrap().clone();
+        let suspended = state.suspended_tabs.lock().unwrap().clone();
+        let mut out = Vec::new();
+        for label in order {
+            if should_auto_suspend(&label, &active, &suspended, &last, now_ms, threshold_ms) {
+                out.push(label);
+            }
+        }
+        (out, active)
+    };
+    let _ = active;
+    let mut n = 0;
+    for label in candidates {
+        match tab_suspend(app.clone(), label.clone()) {
+            Ok(()) => {
+                flog!("[fnos] 自动休眠：{label}（闲置超过 {minutes} 分钟）");
+                n += 1;
+            }
+            // 失败不算异常（例如那一刻它变成了激活标签、或有音频在播）——记一行就够。
+            Err(e) => flog!("[fnos] 自动休眠跳过 {label}：{e}"),
+        }
+    }
+    n
+}
+
+/// 单个标签是否该被自动休眠（**纯函数**，可单测）。
+///
+/// 三条硬条件：不是主标签/标题栏、不是当前激活、还没休眠；再加闲置超阈值。
+pub fn should_auto_suspend(
+    label: &str,
+    active: &str,
+    suspended: &std::collections::HashSet<String>,
+    last_active: &std::collections::HashMap<String, u64>,
+    now_ms: u64,
+    threshold_ms: u64,
+) -> bool {
+    if label == MAIN_WINDOW || label == TITLEBAR_WEBVIEW {
+        return false; // 桌面本体与标题栏永不自动休眠
+    }
+    if label == active {
+        return false; // 用户正在看它
+    }
+    if suspended.contains(label) {
+        return false; // 已经睡了，不重复
+    }
+    // 没有记录（刚建出来还没激活过）→ 用 now 兜底，视为「刚活跃」，本轮不睡。
+    let t = last_active.get(label).copied().unwrap_or(now_ms);
+    now_ms.saturating_sub(t) >= threshold_ms
+}
+
+/// 启动自动休眠的后台线程。
+///
+/// 只在 `autoSuspendMinutes > 0` 时由 main.rs 调用；线程随进程退出（`sleep` 循环里
+/// 不持有任何锁，进程结束时自然消失，没有 join 需求）。
+pub fn spawn_auto_suspend_worker<R: Runtime>(app: AppHandle<R>) {
+    let spawned = std::thread::Builder::new()
+        .name("fnos-auto-suspend".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(AUTO_SUSPEND_SCAN_SECS));
+            // 配置可能在运行中被改（设置 → 通用）。每轮都重读，改完下一轮就按新值判断。
+            let _ = auto_suspend_sweep(&app, now_unix_ms());
+        });
+    match spawned {
+        // 起一行日志：用户报「开了自动休眠但没反应」时，先看这行在不在——
+        // 区分「线程没起」与「起了但判据没命中」。
+        Ok(_) => flog!("[fnos] 自动休眠已启用（每 {AUTO_SUSPEND_SCAN_SECS} 秒扫描一次）"),
+        Err(e) => flog!("[fnos] 自动休眠线程启动失败（该功能不可用）：{e}"),
+    }
+}
+
+/// 自动休眠的扫描粒度（秒）。
+const AUTO_SUSPEND_SCAN_SECS: u64 = 30;
+
+#[cfg(test)]
+mod auto_suspend_tests {
+    use super::*;
+
+    fn active_map(items: &[(&str, u64)]) -> std::collections::HashMap<String, u64> {
+        items.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// 判据的五条分支：每个都必须独立成立（少一条就会误睡或永不睡）。
+    #[test]
+    fn auto_suspend_judgement_covers_every_branch() {
+        let suspended: std::collections::HashSet<String> =
+            ["tab-9".to_string()].into_iter().collect();
+        let now = 10_000_000u64;
+        let threshold = 5 * 60_000; // 5 分钟
+        let map = active_map(&[
+            ("tab-1", now - 6 * 60_000), // 闲置 6 分钟 → 该睡
+            ("tab-2", now - 60_000), // 闲置 1 分钟 → 不睡
+            ("tab-3", now - 6 * 60_000), // 闲置够久但正被看 → 不睡
+        ]);
+
+        // ① 闲置超阈值 → 休眠
+        assert!(
+            should_auto_suspend("tab-1", "tab-3", &suspended, &map, now, threshold),
+            "闲置超过阈值应休眠"
+        );
+        // ② 未超阈值 → 不休眠
+        assert!(
+            !should_auto_suspend("tab-2", "tab-3", &suspended, &map, now, threshold),
+            "闲置不足阈值不该休眠"
+        );
+        // ③ 当前激活 → 永不自动休眠（用户正在看）
+        assert!(
+            !should_auto_suspend("tab-3", "tab-3", &suspended, &map, now, threshold),
+            "激活标签不得自动休眠"
+        );
+        // ④ 已休眠 → 跳过（幂等，避免每 30 秒重复调用）
+        assert!(
+            !should_auto_suspend("tab-9", "tab-3", &suspended, &map, now, threshold),
+            "已休眠的标签不该再处理"
+        );
+        // ⑤ main / titlebar → 永不自动休眠
+        for keep in [MAIN_WINDOW, TITLEBAR_WEBVIEW] {
+            let m = active_map(&[(keep, 0)]); // 闲置极久
+            assert!(
+                !should_auto_suspend(keep, "tab-1", &suspended, &m, now, threshold),
+                "{keep} 永不自动休眠（它承载桌面/标题栏）"
+            );
+        }
+        // ⑥ 已休眠 **且闲置时长超过阈值** —— 专门隔离「已休眠」这一条。
+        //    关键：闲置时长必须过阈值，否则「未超阈值」那条会顺带把它挡掉，
+        //    变成删掉 suspended 检查测试也不红（变异测试抓过这个测试设计缺陷）。
+        let map2 = active_map(&[("tab-8", now - 60 * 60_000)]); // 闲置 1 小时
+        let susp2: std::collections::HashSet<String> =
+            ["tab-8".to_string()].into_iter().collect();
+        assert!(
+            !should_auto_suspend("tab-8", "tab-3", &susp2, &map2, now, threshold),
+            "已休眠的标签即使闲置很久也不得重复处理（幂等）"
+        );
+        // 反向对照：同一个标签若**不在** suspended 集合里，就该被睡——
+        // 证明上面那条拒绝确实来自 suspended 检查，而不是别的原因。
+        assert!(
+            should_auto_suspend("tab-8", "tab-3", &suspended, &map2, now, threshold),
+            "去掉 suspended 标记后同一标签应被判定为可休眠（对照）"
+        );
+
+        // ⑦ 没有活跃记录 → 视为刚活跃，本轮不睡（不能一建出来就睡掉）
+        assert!(
+            !should_auto_suspend("tab-new", "tab-3", &suspended, &map, now, threshold),
+            "没有记录的标签按「刚活跃」处理"
+        );
+    }
+
+    /// 阈值 0 时 `auto_suspend_sweep` 必须**一个都不睡**（配置关 = 功能关）。
+    ///
+    /// 这条锁的是「0 = 关闭」的语义：如果判据里把 0 当成「闲置超过 0 分钟」，
+    /// 那么所有后台标签会在第一轮扫描时被全部睡掉。
+    #[test]
+    fn zero_minutes_means_disabled_in_sweep() {
+        // 直接验证语义：threshold 为 0 时判据会认为「都该睡」——所以 sweep 必须在
+        // 调用判据**之前**就用 minutes == 0 短路返回。这里锁源码里的那个短路。
+        let src = include_str!("commands.rs");
+        let f = src
+            .find("pub fn auto_suspend_sweep")
+            .expect("auto_suspend_sweep 必须存在");
+        let body = &src[f..f + 900.min(src.len() - f)];
+        assert!(
+            body.contains("if minutes == 0 {") && body.contains("return 0;"),
+            "minutes == 0 必须在调用判据前短路（否则 0 会被当成阈值 0 全睡掉）"
+        );
+    }
+
+    /// 自动休眠必须复用 `tab_suspend` 的全部前置检查，不另写判据。
+    #[test]
+    fn sweep_reuses_tab_suspend_instead_of_reimplementing_guards() {
+        let src = include_str!("commands.rs");
+        let f = src.find("pub fn auto_suspend_sweep").expect("sweep 必须存在");
+        let end = src[f..].find("\n/// 单个标签是否该被自动休眠").map(|i| f + i).unwrap_or(src.len());
+        let body = &src[f..end];
+        assert!(
+            body.contains("tab_suspend(app.clone(), label.clone())"),
+            "必须调用 tab_suspend（它已挡住 main/titlebar/激活标签/已休眠）"
+        );
+        // 反例：不许直接调 suspend_webview 绕过那些检查
+        assert!(
+            !body.contains("suspend_webview("),
+            "不得绕过 tab_suspend 直接调 suspend_webview（会漏掉全部前置检查）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod profile_isolation_tests {
+    use super::*;
+
+    /// `profile_dir` 必须只含安全字符——它会拼进文件系统路径。
+    ///
+    /// 这条挡的是路径穿越：`..\..\Windows`、`/etc/passwd`、`C:evil` 这类值
+    /// 一旦进了配置并被拼进 `profiles\<name>`，就会在主目录外建目录。
+    /// 判据写在 `Config::normalize` 里（配置是唯一入口），这里锁它的行为。
+    #[test]
+    fn profile_dir_is_sanitized_against_path_traversal() {
+        let mut c = Config::default();
+        // URL 必须是合法的绝对 http(s)，否则 normalize 会整条丢掉（那是另一条规则）。
+        c.shell
+            .nas_profile_dir_for_test("http://192.168.1.10:5666/", r"../..\Windows\evil");
+        c.normalize();
+        let got = &c.shell.nas_profiles[0].profile_dir;
+        assert!(
+            got.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'),
+            "净华后只允许 [A-Za-z0-9_-]，实为 {got:?}"
+        );
+        assert!(!got.contains(".."), "不得保留 ..（路径穿越）");
+        // 分隔符一律不许留：用 str::contains 配字符串字面量，避免字符字面量的转义坑。
+        assert!(!got.contains("\\") && !got.contains("/"), "不得保留分隔符");
+        // **逐字符白名单**必须真的生效：上面的整体判断在「过滤被改成恒真」时也能过
+        // （因为有害字符碰巧被别的规则挡掉），所以再验一条只含非法字符的输入。
+        let mut c2 = Config::default();
+        c2.shell
+            .nas_profile_dir_for_test("http://192.168.1.11:5666/", "<script>alert(1)</script>");
+        c2.normalize();
+        let got2 = &c2.shell.nas_profiles[0].profile_dir;
+        assert!(
+            !got2.contains('<') && !got2.contains('>') && !got2.contains('('),
+            "不得保留 < > ( 等非白名单字符，实为 {got2:?}"
+        );
+        assert_eq!(
+            got2, "scriptalert1script",
+            "白名单应只留下 [A-Za-z0-9_-]（实为 {got2:?}）"
+        );
+    }
+
+    /// 空 `profileDir` → 用默认数据目录（老配置零迁移成本）。
+    #[test]
+    fn empty_profile_dir_keeps_the_default_data_directory() {
+        let c = Config::default();
+        assert!(
+            active_profile_data_dir(&c).is_none(),
+            "没有 profileDir 时必须返回 None（走 WebView2 默认目录）"
+        );
+    }
+
+    /// 命中地址簿里带 profileDir 的条目 → 返回 <config>/profiles/<name>。
+    #[test]
+    fn matching_profile_yields_its_own_data_directory() {
+        let mut c = Config::default();
+        c.shell.nas_url = "http://192.168.31.76:5666".into();
+        c.shell.nas_profiles = vec![crate::config::NasProfile {
+            name: "NAS".into(),
+            url: "http://192.168.31.76:5666".into(),
+            account: "alice".into(),
+            profile_dir: "nas-1".into(),
+        }];
+        let dir = active_profile_data_dir(&c).expect("应命中地址簿条目");
+        assert!(dir.ends_with(std::path::Path::new("profiles").join("nas-1")),
+            "目录必须是 <config>/profiles/nas-1，实为 {dir:?}");
+    }
+
+    /// 命中条目但 `profileDir` 为空串 → 仍用默认目录。
+    ///
+    /// 这条挡的是「把 `profiles\` 空目录名传下去」——单独看 `Config::default()` 测不出来，
+    /// 因为那时地址簿是空的（找不到条目也会返回 None，两条路径等价）。
+    /// 变异测试确认过：删掉 `!p.profile_dir.is_empty()` 判断，只有这条用例能抓到。
+    #[test]
+    fn matched_profile_with_empty_dir_still_uses_default() {
+        let mut c = Config::default();
+        c.shell.nas_url = "http://192.168.31.76:5666".into();
+        c.shell.nas_profiles = vec![crate::config::NasProfile {
+            name: "NAS".into(),
+            url: "http://192.168.31.76:5666".into(),
+            account: "alice".into(),
+            profile_dir: String::new(), // 命中地址但没启用隔离
+        }];
+        assert!(
+            active_profile_data_dir(&c).is_none(),
+            "命中条目但 profileDir 为空时必须回落到默认目录"
+        );
+    }
+
+    /// 地址不匹配 → 不给独立目录（避免「配了 A 的隔离，实际用 B」）。
+    #[test]
+    fn non_matching_profile_falls_back_to_default() {
+        let mut c = Config::default();
+        c.shell.nas_url = "http://192.168.31.76:5666".into();
+        c.shell.nas_profiles = vec![crate::config::NasProfile {
+            name: "其他".into(),
+            url: "http://10.0.0.9:5666".into(),
+            account: "".into(),
+            profile_dir: "other-1".into(),
+        }];
+        assert!(
+            active_profile_data_dir(&c).is_none(),
+            "地址簿里没有当前地址时不得套用别的目录"
         );
     }
 }

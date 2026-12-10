@@ -132,6 +132,16 @@
             <span class="unit">分钟</span>
           </div>
         </div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">后台标签自动休眠</div>
+            <div class="row-desc">非当前标签闲置超过这个时长就休眠（释放渲染进程内存）；切回时自动唤醒。0 = 关闭。</div>
+          </div>
+          <div class="row-control">
+            <input class="input num" type="number" min="0" max="1440" step="1" data-patch="shell.autoSuspendMinutes" data-kind="number" aria-label="后台标签自动休眠（分钟）">
+            <span class="unit">分钟</span>
+          </div>
+        </div>
                 <div class="card-head"><span class="card-head-title">桌面地址与注入</span><span class="card-head-desc">NAS 地址、证书与站点注入范围。</span></div>
 <div class="row">
           <div class="row-main">

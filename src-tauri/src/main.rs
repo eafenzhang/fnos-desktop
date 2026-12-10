@@ -145,6 +145,10 @@ fn main() {
                     "[fnos] 托盘创建失败：{e}（关窗后将无法从托盘恢复，请勿开启「关闭到托盘」）"
                 ),
             }
+            // 后台标签自动休眠（配置 > 0 才起线程；0 = 关时进程里没有常驻计时器）。
+            if cfg.shell.auto_suspend_minutes > 0 {
+                commands::spawn_auto_suspend_worker(app.handle().clone());
+            }
             // 全局快捷键（启动级设置；注册失败只落日志）。
             if cfg.shell.global_hotkey_enabled {
                 hotkey::install(app.handle().clone());
