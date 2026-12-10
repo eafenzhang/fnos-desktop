@@ -49,7 +49,12 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&show, &reload, &settings, &sep, &quit])?;
 
-    TrayIconBuilder::with_id(TRAY_ID)
+    // **必须把返回值存回 app**——`TrayIcon` 是引用计数的 RAII 句柄：
+    // 源码注释原话是 "the icon is removed when the last instance is dropped"
+    //（tauri-2.12.0/src/tray/mod.rs:394）。此前写成 `.build(app)?;` 直接丢弃返回值，
+    // 于是「创建成功」之后立刻被 drop → 系统托盘里从来没有图标，而日志里一切正常。
+    // 2026-12-10 用户报「没有看到托盘图标」才查出这一条。
+    let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon()?)
         .tooltip("fnOS")
         .menu(&menu)
@@ -79,7 +84,26 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    // 存进 manager：`app.tray_by_id(TRAY_ID)` 是其他模块（如更新 tooltip）的取用入口。
+    // **不能只 `let _ = tray;`** —— 那仍然是「活在局部作用域」，函数返回即 drop。
+    app.manage(TrayHandle { _icon: tray });
+    // tauri 侧登记确认：`tray_by_id` 从 resources_table 取，取不到说明这次创建没落到
+    // 内部状态里（真失败的强信号）。Shell 侧是否真的显示，由 `verify_shell` 再查一层。
+    match app.tray_by_id(TRAY_ID) {
+        Some(_) => {}
+        None => crate::logfile::flog!("[fnos] 托盘句柄登记失败（tray_by_id 取不到）"),
+    }
+    verify_shell(app);
     Ok(())
+}
+
+/// 托盘图标的存活持有者。
+///
+/// 存在的唯一理由：`TrayIcon` 一旦被 drop，图标就从系统托盘消失（引用计数语义）。
+/// 把句柄挂在 tauri 的 manager 上 → 生命周期跟 AppHandle 一致 → 图标常驻。
+struct TrayHandle<R: Runtime> {
+    /// 只为持有，永不读取：`_icon` 前缀让 rustc 不报 dead_code。
+    _icon: tauri::tray::TrayIcon<R>,
 }
 
 /// 菜单「显示窗口」：显示 + `set_focus`，最小化的先还原。
@@ -131,6 +155,159 @@ pub fn apply_window_geom<R: Runtime>(w: &tauri::Window<R>, cfg: &Config) {
         }
     }
 }
+
+// ---------- 诊断：自建托盘通知项，绕过 tray-icon ----------
+//
+// 用途：tray-icon 的 `NIM_ADD` 失败是静默的，只有自己按**同样的参数**调一次才能拿到
+// 错误码与失败原因。这段**不替代** tray-icon（菜单/事件仍由它负责），只在自检失败时
+// 额外注册一个最小图标作为兜底——Shell 接受它就至少保证了「托盘里有个东西可点」。
+//
+// 2026-12-10：用户报「没有看到托盘图标」，实测 tray-icon 的 NIM_ADD 被拒（rect 取不到），
+// 而进程外独立探针用同一张 PNG 却能成功。差异可能在 tray-icon 传的 HICON 上。
+
+/// 兜底托盘：直接用 Win32 `Shell_NotifyIcon` 注册一个只有 tooltip 的图标。
+///
+/// 失败返回错误码（`GetLastError`），成功返回 `Ok(())`。调用方据此落日志。
+#[cfg(windows)]
+pub fn register_fallback<R: Runtime>(app: &AppHandle<R>) -> Result<(), u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, LoadIconW, RegisterClassW,
+        WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, IDI_APPLICATION, WM_USER,
+    };
+    // Shell_NotifyIcon 相关类型在 windows-sys 的 Win32_UI_Shell，需要 feature。
+    // 这个项目没有开该 feature，所以这里用**手写绑定**（结构体布局与 Win32 头文件一致，
+    // 已在 2026-12-10 用 Python ctypes 交叉验证：size = 976 字节）。
+    #[repr(C)]
+    struct NotifyIconDataW {
+        cb_size: u32,
+        hwnd: isize,
+        uid: u32,
+        uflags: u32,
+        ucallback_message: u32,
+        hicon: isize,
+        sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: [u8; 16],
+        h_balloon_icon: isize,
+    }
+    extern "system" {
+        fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconDataW) -> i32;
+    }
+    const NIM_ADD: u32 = 0;
+    const NIF_MESSAGE: u32 = 1;
+    const NIF_ICON: u32 = 2;
+    const NIF_TIP: u32 = 4;
+
+    let hinstance = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) };
+    let class_name: Vec<u16> = "fnos_tray_fallback\0".encode_utf16().collect();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(DefWindowProcW),
+        hInstance: hinstance as _,
+        lpszClassName: class_name.as_ptr(),
+        ..unsafe { std::mem::zeroed() }
+    };
+    unsafe { RegisterClassW(&wc) };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_name.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0, 0, 0, 0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance as _,
+            std::ptr::null_mut(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err(unsafe { windows_sys::Win32::Foundation::GetLastError() });
+    }
+    let hicon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+    let mut nid: NotifyIconDataW = unsafe { std::mem::zeroed() };
+    nid.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+    nid.hwnd = hwnd as isize;
+    nid.uid = 1;
+    nid.uflags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.ucallback_message = WM_USER + 1;
+    nid.hicon = hicon as isize;
+    for (i, c) in "fnOS".encode_utf16().enumerate() {
+        nid.sz_tip[i] = c;
+    }
+    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &mut nid) };
+    if ok == 0 {
+        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        unsafe { DestroyWindow(hwnd) };
+        return Err(err);
+    }
+    let _ = app; // 当前的兜底图标只提供 tooltip；菜单仍由 tray-icon 那条路负责
+    crate::logfile::flog!("[fnos] 兜底托盘图标已注册（Shell 接受）");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn register_fallback<R: Runtime>(_app: &AppHandle<R>) -> Result<(), u32> {
+    Err(0)
+}
+
+// ---------- Shell 侧自检与补偿 ----------
+//
+// 背景（2026-12-10 用户报「没有看到托盘图标」）：`tray-icon` crate 的 `NIM_ADD` 失败时
+// **静默忽略**（源码 `platform_impl/windows/mod.rs:159` 的空 if 分支），只等 `TaskbarCreated`
+// 广播再重试——而那条广播只在 explorer.exe 重启时来。于是「Shell 拒绝一次」就变成
+// 「直到重启 explorer 之前永远没有图标」，且日志里一切正常（tauri 侧句柄登记成功）。
+//
+// 对策：建完托盘后**自检** `TrayIcon::rect()`——它是 `Shell_NotifyIconGetRect` 的封装，
+// 在**本进程内**调用（不受跨进程权限影响）。拿到矩形 = 图标真的在 Shell 里；
+// 返回 None = Shell 侧没有它。这是唯一可信的进程内判据。
+
+/// 自检：Shell 是否真的接受了这个托盘图标，失败则尝试恢复。
+#[cfg(windows)]
+fn verify_shell<R: Runtime>(app: &AppHandle<R>) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return; // 上面已经记过「登记失败」
+    };
+    match tray.rect() {
+        Ok(Some(r)) => {
+            // 打印得到的矩形（Debug 形态即可：这里只要「有值」这个事实）
+            crate::logfile::flog!("[fnos] 托盘图标已在 Shell 中就绪（{r:?}）");
+        }
+        Ok(None) => {
+            // rect() 返回 None：图标不在 Shell 的通知区里（NIM_ADD 被拒或从未生效）。
+            // 尝试用「先隐藏再显示」触发一次重注册（tray-icon 的 set_visible 会发
+            // WM_USER_SHOW_TRAYICON → set_tray_visible → NIM_MODIFY；虽然对缺失的图标
+            // 通常无效，但若只是被隐藏则能生效）。
+            let _ = tray.set_visible(false);
+            let _ = tray.set_visible(true);
+            match tray.rect() {
+                Ok(Some(_)) => crate::logfile::flog!("[fnos] 托盘图标经重试后已恢复"),
+                _ => {
+                    // tray-icon 那条路彻底不行 → 用自建的最小通知项兜底。
+                    // 它只有 tooltip（没有菜单），但至少让用户**看得到**、知道程序还在。
+                    match register_fallback(app) {
+                        Ok(()) => crate::logfile::flog!(
+                            "[fnos] tray-icon 注册失败，已用兜底图标（无右键菜单）替代"
+                        ),
+                        Err(code) => crate::logfile::flog!(
+                            "[fnos] 托盘图标不在 Shell 里（rect 取不到；兜底也失败 err={code}）：                             关窗后将无法从托盘恢复，请勿开启「关闭到托盘」"
+                        ),
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            crate::logfile::flog!("[fnos] 托盘自检失败：{e}");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn verify_shell<R: Runtime>(_app: &AppHandle<R>) {}
 
 #[cfg(test)]
 mod tests {

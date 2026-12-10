@@ -112,7 +112,15 @@ fn main() {
                 std::process::exit(failure.exit_code);
             }
 
-            tray::install(app.handle())?;
+            // 托盘：唯一常驻入口（关窗后靠它回来）。失败必须**写日志**再继续——
+            // 此前是裸 `?`，release 下失败只会表现为「托盘没了、程序还在跑」，日志里
+            // 一个字都没有，用户只能看到「没有托盘图标」却拿不到任何线索。
+            match tray::install(app.handle()) {
+                Ok(()) => logfile::flog!("[fnos] 托盘图标已创建"),
+                Err(e) => logfile::flog!(
+                    "[fnos] 托盘创建失败：{e}（关窗后将无法从托盘恢复，请勿开启「关闭到托盘」）"
+                ),
+            }
             // 全局快捷键（启动级设置；注册失败只落日志）。
             if cfg.shell.global_hotkey_enabled {
                 hotkey::install(app.handle().clone());

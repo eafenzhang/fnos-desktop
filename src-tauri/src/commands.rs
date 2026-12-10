@@ -4860,8 +4860,37 @@ pub fn is_recreating<R: Runtime>(app: &AppHandle<R>) -> bool {
 
 /// `shell.closeToTray`（gap (c)）：默认 `true` = D5 的「关窗隐藏」；`false` = 真的关闭
 /// 主窗口（最后一个窗口关闭时 tauri 退出进程）。
+///
+/// **托盘可用性护栏（2026-12-10）**：`closeToTray` 的语义是「收进托盘」，前提是**托盘真的在**。
+/// 实测本机 `Shell_NotifyIcon(NIM_ADD)` 被 Shell 拒绝、图标不在通知区——此时若仍按
+/// `closeToTray=true` 把窗口藏起来，用户就**再也找不回窗口**（没有托盘可点，任务栏里也没有
+/// 已隐藏的窗口）。所以这里把「托盘不可用」当作「不能收进托盘」，按真的关闭处理：
+/// 进程退出后用户重新启动即可，至少不是无声消失。
 pub fn close_to_tray<R: Runtime>(app: &AppHandle<R>) -> bool {
-    current(app).shell.close_to_tray
+    if !current(app).shell.close_to_tray {
+        return false;
+    }
+    tray_available(app)
+}
+
+/// 托盘图标是否真的在系统通知区里（进程内判据：`TrayIcon::rect()`）。
+///
+/// 只缓存**首次成功**的结果：一旦确认可用就不再重复查询（每次 `rect()` 都要跨进程问
+/// Shell，不该放在窗口关闭这种热路径上反复做）；首次就不可用时不缓存——那种情况下
+/// 环境可能变化（用户重启 explorer），值得再试一次。
+pub fn tray_available<R: Runtime>(app: &AppHandle<R>) -> bool {
+    static AVAILABLE: AtomicBool = AtomicBool::new(false);
+    if AVAILABLE.load(Ordering::Relaxed) {
+        return true;
+    }
+    let ok = app
+        .tray_by_id(crate::tray::TRAY_ID)
+        .and_then(|t| t.rect().ok().flatten())
+        .is_some();
+    if ok {
+        AVAILABLE.store(true, Ordering::Relaxed);
+    }
+    ok
 }
 
 #[tauri::command]
