@@ -293,9 +293,27 @@ fn verify_shell<R: Runtime>(app: &AppHandle<R>) {
                         Ok(()) => crate::logfile::flog!(
                             "[fnos] tray-icon 注册失败，已用兜底图标（无右键菜单）替代"
                         ),
-                        Err(code) => crate::logfile::flog!(
-                            "[fnos] 托盘图标不在 Shell 里（rect 取不到；兜底也失败 err={code}）：                             关窗后将无法从托盘恢复，请勿开启「关闭到托盘」"
-                        ),
+                        Err(code) => {
+                            // 一次把「为什么 + 怎么办」写全，不要让用户只能干看着。
+                            // 用 `concat!` 拼**格式串**（不是先拼好再用 replace）：分句写在源码里
+                            // 可读，运行时仍是一条完整日志，不会被折成一坨空格。
+                            let il = process_integrity_label();
+                            crate::logfile::flog!(
+                                concat!(
+                                    "[fnos] 托盘图标无法注册（err={}，本进程完整性={}）。",
+                                    "常见原因：本进程完整性级别低于任务栏（explorer.exe），",
+                                    "Windows 的 UIPI 会拒绝对高完整性 Shell 注册通知图标。",
+                                    "注意：本机「以管理员身份运行」无效——实测 Medium/High 下",
+                                    "WebView2 反而创建失败（0x80070005），因为 WebView2 要求",
+                                    "与 Shell 同级或更低的完整性。要让两者都工作，需让 explorer",
+                                    "回到 Medium（UAC 的 ConsentPromptBehaviorAdmin 改为 5，",
+                                    "或改用非内置 Administrator 账户日常登录）。",
+                                    "（关窗行为已自动降级为「真正退出」，不会让程序无声消失）"
+                                ),
+                                code,
+                                il
+                            );
+                        }
                     }
                 }
             }
@@ -308,6 +326,80 @@ fn verify_shell<R: Runtime>(app: &AppHandle<R>) {
 
 #[cfg(not(windows))]
 fn verify_shell<R: Runtime>(_app: &AppHandle<R>) {}
+
+
+
+/// 本进程的完整性级别标签（Low / Medium / High / System / 未知）。
+///
+/// 只用于**诊断日志**：托盘注册失败时把「本进程是什么级别」写出来，
+/// 用户/维护者才能判断是不是 UIPI 的完整性不匹配（低 IL 进程无法向高 IL 的
+/// explorer 注册通知图标）。取不到就返回 "未知"，绝不让诊断本身成为失败点。
+#[cfg(windows)]
+fn process_integrity_label() -> &'static str {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY：句柄由 OpenProcessToken 填充；失败直接返回「未知」。
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 {
+        return "未知";
+    }
+    let mut needed: u32 = 0;
+    unsafe { GetTokenInformation(token, TokenIntegrityLevel, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        unsafe { CloseHandle(token) };
+        return "未知";
+    }
+    // TOKEN_MANDATORY_LABEL 里是一个 SID；用足够的缓冲装下它。
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return "未知";
+    }
+    // SAFETY：buf 已按 TokenIntegrityLevel 布局填充（TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES { Sid, Attributes } }）。
+    let label = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+    if label.Label.Sid.is_null() {
+        return "未知";
+    }
+    // 完整性的 RID 是 SID 的最后一个子权威（0x1000/0x2000/0x3000/0x4000）。
+    // 直接按已知偏移读会让代码依赖 SID 内存布局，所以用 GetSidSubAuthority 读。
+    use windows_sys::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount};
+    let cnt_ptr = unsafe { GetSidSubAuthorityCount(label.Label.Sid) };
+    if cnt_ptr.is_null() {
+        return "未知";
+    }
+    let cnt = unsafe { *cnt_ptr } as u32;
+    let rid_ptr = unsafe { GetSidSubAuthority(label.Label.Sid, cnt - 1) };
+    if rid_ptr.is_null() {
+        return "未知";
+    }
+    let rid = unsafe { *rid_ptr };
+    match rid {
+        0x1000 => "Low",
+        0x2000 => "Medium",
+        0x3000 => "High",
+        0x4000 => "System",
+        _ => "未知",
+    }
+}
+
+#[cfg(not(windows))]
+fn process_integrity_label() -> &'static str {
+    "未知"
+}
 
 #[cfg(test)]
 mod tests {

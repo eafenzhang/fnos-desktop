@@ -36,7 +36,7 @@ sha2 = "0.10"
 # ProcessStatus / Threading / Diagnostics：PT-3 的标签休眠内存埋点——
 # 按 exe 名筛 `msedgewebview2.exe`、再按进程树（Toolhelp 父链）只留本应用派生的那棵，
 # 最后累加 Working Set（K32EnumProcesses + QueryFullProcessImageNameW + K32GetProcessMemoryInfo）。
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Security"] }
 # 渲染进程崩溃恢复：Tauri 暴露了 WebView2 controller，但 ProcessFailed 事件要用
 # webview2-com 的 handler 类型挂上去（版本与 wry 0.57 传递依赖一致）。
 webview2-com = "0.39"
