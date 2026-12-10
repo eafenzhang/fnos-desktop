@@ -1008,4 +1008,60 @@ test('完美图标：宿主带截断元数据时显示「仅加载前 N 项，�
     { truncated: true, totalCount: 500, shownCount: 2, reason: 'channel-budget' });
   assert.ok(PAGE.includes('仅加载前 ${state.iconTruncation.shownCount} 项'), '横幅文案要带已加载项数');
   assert.ok(HTML.includes('id="iconItemsBanner"'), '横幅节点必须存在');
+// ---------- 纯函数层与 Rust 同义（`settings-pure.js` 拆分后的三条锁） ----------
+//
+// 这些函数是 Rust 规则的 JS 镜像。此前混在 2100 行的 DOM 文件里，只能靠「读代码」保证
+// 两侧不漂移；现在抽到 settings-pure.js（零 DOM / 零 IPC），可以逐条钉住同义关系。
+
+test('Rust 同义 · originOf 与 Url::origin() 同形状（小写 host、保留非默认端口、去尾斜杠与路径）', () => {
+  // 与 `url::Url::origin().ascii_serialization()` 的对齐点：
+  //   · host 一律小写；· 默认端口（http:80 / https:443）不出现；
+  //   · 非默认端口保留；· 不含路径、查询、片段；· 非 http(s) 一律拒绝。
+  assert.equal(page.originOf('https://NAS.Example.COM:5666/webui?a=1#x'), 'https://nas.example.com:5666');
+  assert.equal(page.originOf('HTTPS://NAS.LOCAL/'), 'https://nas.local');
+  assert.equal(page.originOf('http://nas.local:80/x'), 'http://nas.local');
+  assert.equal(page.originOf('https://nas.local:443/x'), 'https://nas.local');
+  // Rust 侧同样的形状（`Url::parse("https://NAS.Example.COM:5666/webui").origin()`）
+  assert.equal(page.originOf('   https://nas.local:5666   '), 'https://nas.local:5666', '必须 trim');
+  for (const bad of ['', 'not a url', 'javascript:alert(1)', 'file:///C:/x', 'about:blank', 'chrome-error://chromewebdata/']) {
+    assert.equal(page.originOf(bad), '', `必须给空串：${bad}`);
+  }
+});
+
+test('Rust 同义 · validWebviewProxy 与 validate_webview_proxy 同一组约束', () => {
+  // Rust：协议 {http,https,socks5} / 必须有 host / 无 userinfo / path 空或 "/" / 无 query·fragment / 无空白。
+  // 逐条对应上面的实现，任何一侧放宽都会让「界面说能用、宿主拒绝」。
+  const ok = [
+    'http://127.0.0.1:7890', 'https://proxy.corp.example:8443',
+    'socks5://127.0.0.1:1080', 'socks5://proxy.local:1080',
+    '  http://127.0.0.1:7890  ', '', // 空串 = 不用代理，两侧都合法
+  ];
+  for (const p of ok) assert.equal(page.validWebviewProxy(p), true, `必须放行：${JSON.stringify(p)}`);
+  const bad = [
+    'ftp://127.0.0.1:21',        // 协议不在白名单
+    'http://user:pw@127.0.0.1',  // 内嵌凭据（WebView2 不支持）
+    'http://127.0.0.1:7890/path',// 带路径
+    'http://127.0.0.1:7890?a=1', // 带查询
+    'http://127.0.0.1:7890#f',   // 带片段
+    'http://',                   // 缺 host
+    'http//127.0.0.1:7890',      // 不是合法 URL
+    'http://127.0.0.1:7890 x',   // 含空白
+  ];
+  for (const p of bad) assert.equal(page.validWebviewProxy(p), false, `必须拒绝：${JSON.stringify(p)}`);
+  // 「只是 "/" 的路径」两侧都接受（Rust 的 `path.is_empty() || path == "/"`）
+  assert.equal(page.validWebviewProxy('http://127.0.0.1:7890/'), true);
+});
+
+test('Rust 同义 · normalizeNasUrl 与 config::parse_web_url 语义一致（不做协议猜测）', () => {
+  // Rust：`Url::parse(trim)` 成功 **且** scheme ∈ {http,https} **且** host 非空。
+  // 关键：不补 http://（`nas.local:5666` 在 JS 里会被解析成 scheme=nas.local，必须拒）。
+  assert.equal(page.normalizeNasUrl('https://nas.local:5666'), 'https://nas.local:5666/');
+  assert.equal(page.normalizeNasUrl('  http://192.168.1.10:5666  '), 'http://192.168.1.10:5666/');
+  for (const bad of ['nas.local:5666', 'nas.local', 'ftp://nas.local', 'https://', '', 'javascript:alert(1)']) {
+    assert.equal(page.normalizeNasUrl(bad), null, `必须给 null：${bad}`);
+  }
+  // 与白名单同一形状：`originOf` 是 `normalizeNasUrl` 去掉路径/端口规范化后的结果
+  assert.equal(page.originOf(page.normalizeNasUrl('https://NAS.local:5666/a/b')), 'https://nas.local:5666');
+});
+
 });
