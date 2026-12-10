@@ -232,14 +232,15 @@ pub struct AppState {
     ///
     /// 失效判据是 [`injector::script_fingerprint`]：只覆盖真正进脚本的配置项。
     /// 缓存**不跨进程**、也不落盘（脚本正文随 `Config` 内存态同寿命）。
-    pub init_script: Mutex<Option<(String, String)>>,
-    /// `wrap_origin_script` 结果的缓存（性能轮半程版）：`(缓存键, 已包闸门的脚本)`。
+    pub init_script: std::sync::Mutex<Option<(String, std::sync::Arc<str>)>>,
+    /// `wrap_origin_script` 结果的缓存（性能轮完整版）：`(缓存键, 已包闸门的脚本)`。
     ///
-    /// 命中路径只 `clone` 一次，不再把 0.5–1.6 MB 的脚本重新 `format!` 一遍
-    /// （release 实测 wrap 成本：开图标 675–803 µs、默认档 171 µs）。
+    /// 命中路径**只 `Arc::clone`**（约 50 ns），不再把 0.5–1.6 MB 的脚本重新 `format!`
+    /// 一遍、也不再 `String::clone` 一次（release 实测：wrap 开图标 675–803 µs、默认档
+    /// 171 µs；clone 开图标 ≈274 µs、默认档 ≈90 µs）。
     /// 键必须同时包含**指纹**与**排序后的 origins**：origins 不在脚本指纹里
     /// （`homeUrl`/`nasUrl` 是宿主私有键），漏了就会拿到旧的闸门集合 → 页面静默不注入。
-    pub init_script_wrapped: Mutex<Option<(String, String)>>,
+    pub init_script_wrapped: std::sync::Mutex<Option<(String, std::sync::Arc<str>)>>,
     /// 快捷键命令的上次执行时刻（Unix 毫秒；`0` = 还没执行过）。
     ///
     /// 见 [`KEY_COOLDOWN_MS`]：页面（任何页面）都写得动 `document.title`，这条通道必须假设
@@ -860,22 +861,28 @@ fn apply_to_page<R: Runtime>(app: &AppHandle<R>, cfg: &Config) {
 ///
 /// **锁纪律**：只在锁内做「查键 / 写回」，**不在锁内**跑昂贵的 `build_init_script`——
 /// 否则并发开两个标签时第二个会被第一个的长耗时卡住。
-pub fn init_script_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) -> String {
+///
+/// **返回 `Arc<str>`**（性能轮完整版）：缓存命中时只 `Arc::clone`（约 50 ns），不再复制
+/// 0.5–1.6 MB 的脚本正文（release 实测 clone：开图标 ≈274 µs、默认档 ≈90 µs）。
+/// 调用方拿到的仍是同一种字节串——`&*arc` / `arc.to_string()` 的转换点在
+/// `initialization_script(impl Into<String>)` 那一句（tauri 的 API 就是要一个 owned String，
+/// 那一次拷贝不可避免）。
+pub fn init_script_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) -> std::sync::Arc<str> {
     let key = injector::script_fingerprint(cfg);
     {
         let state = app.state::<AppState>();
         let cached = state.init_script.lock().unwrap();
         if let Some((cached_key, script)) = cached.as_ref() {
             if *cached_key == key {
-                return script.clone();
+                return std::sync::Arc::clone(script);
             }
         }
     }
     // 锁外构建（可能读盘，几十毫秒级）
-    let script = injector::build_init_script(cfg);
+    let script: std::sync::Arc<str> = std::sync::Arc::from(injector::build_init_script(cfg));
     {
         let state = app.state::<AppState>();
-        *state.init_script.lock().unwrap() = Some((key, script.clone()));
+        *state.init_script.lock().unwrap() = Some((key, std::sync::Arc::clone(&script)));
     }
     script
 }
@@ -892,33 +899,37 @@ fn wrap_cache_key(fingerprint: &str, origins: &[String]) -> String {
     format!("{fingerprint}|{}", sorted.join(","))
 }
 
-/// 半程版缓存：只缓存 wrap 的结果、返回类型仍是 `String`（命中时 clone 一次）。
+/// 完整版缓存：缓存 wrap 的结果、返回 `Arc<str>`（命中路径零拷贝）。
 ///
 /// 抽成**不碰 `AppHandle`** 的函数，单测可以直接量收益、验字节等价。
 fn wrap_cached(
-    slot: &Mutex<Option<(String, String)>>,
+    slot: &Mutex<Option<(String, std::sync::Arc<str>)>>,
     fingerprint: &str,
     origins: &[String],
     script: &str,
-) -> String {
+) -> std::sync::Arc<str> {
     let key = wrap_cache_key(fingerprint, origins);
     {
         let guard = slot.lock().unwrap();
         if let Some((cached_key, wrapped)) = guard.as_ref() {
             if *cached_key == key {
-                return wrapped.clone();
+                return std::sync::Arc::clone(wrapped);
             }
         }
     }
     // 锁外计算（wrap 要拷贝整段脚本），再写回。
-    let wrapped = injector::wrap_origin_script(origins, script);
-    *slot.lock().unwrap() = Some((key, wrapped.clone()));
+    let wrapped: std::sync::Arc<str> =
+        std::sync::Arc::from(injector::wrap_origin_script(origins, script));
+    *slot.lock().unwrap() = Some((key, std::sync::Arc::clone(&wrapped)));
     wrapped
 }
 
 /// 建窗 / 开标签页用的「已过闸门」脚本（带缓存）。输出与
 /// `wrap_origin_script(shell_origins(cfg), init_script_cached(app, cfg))` 逐字节相同。
-pub fn init_script_wrapped_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) -> String {
+pub fn init_script_wrapped_cached<R: Runtime>(
+    app: &AppHandle<R>,
+    cfg: &Config,
+) -> std::sync::Arc<str> {
     let fingerprint = injector::script_fingerprint(cfg);
     let origins = shell_origins(cfg);
     let key = wrap_cache_key(&fingerprint, &origins);
@@ -927,7 +938,7 @@ pub fn init_script_wrapped_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) 
         let guard = state.init_script_wrapped.lock().unwrap();
         if let Some((cached_key, wrapped)) = guard.as_ref() {
             if *cached_key == key {
-                return wrapped.clone();
+                return std::sync::Arc::clone(wrapped);
             }
         }
     }
@@ -1042,7 +1053,10 @@ fn build_main_window_with<R: Runtime>(
     if !script.is_empty() {
         // gap (a)：`inject_enabled=false` 时 `build_init_script` 返回空串，此时**不注册**
         // 空脚本——「取消勾选能真正停掉注入」的前提。
-        main_webview = main_webview.initialization_script(script);
+        // `Arc<str> → String` 这一跳是 tauri 的 `impl Into<String>` 要求的（它收一个
+        // owned String，`Arc<str>` 没有 `Into<String>`），无法避免；本壳内部那两次拷贝
+        // （命中路径的 `String::clone` 与 `wrap_origin_script` 的重拼）已由缓存消除。
+        main_webview = main_webview.initialization_script(script.to_string());
     }
     window.add_child(
         main_webview,
@@ -2130,6 +2144,9 @@ fn create_popup_window<R: Runtime>(
             // （如 platform.deepseek.com）不执行 mods/shim。见 injector::wrap_origin_script。
             // 闸门的 origin 清单与注册判据同一份（`shell_origins`；域名族由闸门 JS 自己认）：
             // 旧实现只发主地址那一个 origin，登录弹窗导航到 FN Connect 设备域名时同样会被挡。
+            //
+            // 弹窗不是「建窗/开标签」的主路径（一次性、每个登录流程一次），所以这里
+            // 直接 wrap、不另开一份弹窗专用缓存——多加一格缓存就等于多一处键要维护。
             let gated = injector::wrap_origin_script(&allowed_origins, &script);
             if !gated.is_empty() {
                 // T14f：WebView2 的 SetNewWindow 导航可能快于初始化脚本注册，直接
@@ -2260,12 +2277,18 @@ fn is_control_origin_trusted<R: Runtime>(app: &AppHandle<R>, webview: &Webview<R
 ///
 /// 「同源」的比较对象是 [`resolve_main_url`]（与建窗/重建用的是同一份地址解析），
 /// 所以 `nasUrl`/`homeUrl` 的切换不会让这两个入口对同一个标签做出不同判断。
-fn init_script_for_tab<R: Runtime>(app: &AppHandle<R>, cfg: &Config, url: &tauri::Url) -> String {
+fn init_script_for_tab<R: Runtime>(
+    app: &AppHandle<R>,
+    cfg: &Config,
+    url: &tauri::Url,
+) -> std::sync::Arc<str> {
     let desktop = resolve_main_url(cfg, None);
     if same_origin(&desktop, url) && is_desktop_or_auth_page(&desktop, url) {
         init_script_wrapped_cached(app, cfg)
     } else {
-        injector::build_core_script()
+        // 核心档只有 9.4 KB，不值得为它做缓存——但也别把 String 交给调用方：
+        // 返回类型统一成 `Arc<str>`，调用点就不必关心「哪一档是共享的」。
+        std::sync::Arc::from(injector::build_core_script())
     }
 }
 
@@ -2298,7 +2321,8 @@ pub async fn open_app_tab<R: Runtime>(app: &AppHandle<R>, url: tauri::Url) -> Re
     let script = init_script_for_tab(app, &cfg, &url);
     let mut builder = tab_webview_builder(&label, url.clone(), app, None);
     if !script.is_empty() {
-        builder = builder.initialization_script(script);
+        // 同主窗口：`Arc<str> → String` 是 tauri `impl Into<String>` 的那一跳。
+        builder = builder.initialization_script(script.to_string());
     }
     // 最小化时 Windows 对 `inner_size` 报 0×0：直接减标题栏高度会得到负值，`add_child`
     // 要么失败、要么建出一个 0 高的 Webview（表现就是「页面里调 window.open 没反应」）。
@@ -7835,10 +7859,11 @@ mod tests {
         samples[samples.len() / 2]
     }
 
-    /// 半程版 wrap 缓存：字节等价 + 键语义 + 命中路径收益（数字用 `--nocapture` 看）。
+    /// 完整版 wrap 缓存：字节等价 + 键语义 + **命中路径零拷贝** + 收益（数字用 `--nocapture` 看）。
     ///
-    /// 断言部分锁**不变式**（Byte equality），耗时只打印不设阈值——CI 机器的抖动
-    /// 不该决定测试红绿。
+    /// 断言部分锁**不变式**（Byte equality / 指针共享），耗时只打印不设阈值——CI 机器的抖动
+    /// 不该决定测试红绿。指针相等是「没有 clone」的**机械证据**：若有人把返回类型改回
+    /// `String`、或在命中路径上补一次 `.to_string()`，`Arc::ptr_eq` 立刻变红。
     #[test]
     fn wrapped_script_cache_is_byte_identical_and_cheaper() {
         let mut icons_cfg = Config::default();
@@ -7853,23 +7878,31 @@ mod tests {
 
             let first = wrap_cached(&slot, &fp, &origins, &script);
             assert_eq!(
-                first,
+                &*first,
                 crate::injector::wrap_origin_script(&origins, &script),
                 "{name}: 缓存值必须与直接 wrap 逐字节相同"
             );
             let second = wrap_cached(&slot, &fp, &origins, &script);
-            assert_eq!(first, second, "{name}: 命中路径必须返回同一份字节");
+            assert_eq!(&*first, &*second, "{name}: 命中路径必须返回同一份字节");
+            assert!(
+                std::sync::Arc::ptr_eq(&first, &second),
+                "{name}: 命中路径必须共享同一个 Arc（返回 String 或补 clone 都会让这条变红）"
+            );
 
             // origins 变了 → 键必须变、必须重算（否则用户拿到旧闸门集合）
             let mut other = origins.clone();
             other.push("https://app.example.com".into());
             let third = wrap_cached(&slot, &fp, &other, &script);
             assert_eq!(
-                third,
+                &*third,
                 crate::injector::wrap_origin_script(&other, &script),
                 "{name}: origins 变了必须重算"
             );
-            assert_ne!(first, third, "{name}: 多放行一个 origin，闸门脚本必须不同");
+            assert_ne!(&*first, &*third, "{name}: 多放行一个 origin，闸门脚本必须不同");
+            assert!(
+                !std::sync::Arc::ptr_eq(&first, &third),
+                "{name}: 键变了必须换一份新 Arc（不能复用旧值）"
+            );
 
             // 顺序无关：同一个集合换个顺序不该让缓存失效
             let mut shuffled = origins.clone();
@@ -7880,7 +7913,7 @@ mod tests {
                 "{name}: origin 顺序不影响缓存键"
             );
 
-            // 复位到原始键后量收益：现状 = clone + wrap，半程版 = clone
+            // 复位到原始键后量收益：现状 = clone + wrap，完整版 = Arc::clone
             let _ = wrap_cached(&slot, &fp, &origins, &script);
             let n = 30;
             let before = median_micros_cmd(n, || {
