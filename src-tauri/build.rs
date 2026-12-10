@@ -70,6 +70,7 @@ fn main() {
             "open_tab_menu",
             // 标签栏「有新版本」徽标 → 打开设置窗（只授 titlebar）。
             "open_settings_window",
+            "remember_current_origin",
             // 全屏按钮 / Esc 退出全屏；同样只授 titlebar。
             "set_fullscreen",
         ]),

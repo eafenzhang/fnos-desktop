@@ -464,6 +464,8 @@
   }
 
   var injectHint = null;
+  /** 待「记住」的 origin（空串 = 没在建议态）。 */
+  var pendingRememberOrigin = '';
 
   /**
    * 宿主注入状态推送：`{show, reason, origin, canEnable}` → 显示/隐藏「未注入」徽标。
@@ -482,14 +484,21 @@
     if (!el) return;
     var show = !!(state && state.show);
     el.hidden = !show;
+    pendingRememberOrigin = '';
     if (!show) return;
     var origin = String((state && state.origin) || '');
     var reason = String((state && state.reason) || 'unconfigured-origin');
+    var suggest = !!(state && state.suggestRemember);
     var tip;
     if (reason === 'inject-disabled') {
       tip = '界面美化总开关已关闭：点击打开设置 → 通用 →「注入界面美化」';
     } else if (reason === 'official-home') {
       tip = '飞牛官网门户不注入美化（设计如此）';
+    } else if (suggest && origin) {
+      // 看起来就是用户自己的 NAS：把动作说具体，并给一键入口（点徽标 = 记住）
+      tip = `这看起来是你的 NAS（${origin}），但还没记为桌面地址，所以美化没有注入。`
+          + '点这里记住它（之后启动直达，无需再配）。';
+      pendingRememberOrigin = origin;
     } else if (origin) {
       tip = `当前站点 ${origin} 未注入界面美化：点击打开设置 → 通用 →「为当前站点注入」`;
     } else {
@@ -497,8 +506,10 @@
     }
     el.title = tip;
     el.setAttribute('aria-label', tip);
-    // 徽标文字保持极短（32px 高的标题栏，长文案会被裁）：只区分「未注入」与「开关关着」
-    el.textContent = reason === 'inject-disabled' ? '未开启' : '未注入';
+    // 徽标文字保持极短（32px 高的标题栏，长文案会被裁）
+    el.textContent = reason === 'inject-disabled'
+      ? '未开启'
+      : (suggest ? '记住地址' : '未注入');
   }
 
   function activeTabState() {
@@ -605,10 +616,20 @@
         invoke('open_settings_window');
       });
     }
-    // 「未注入」徽标：点击同样打开设置窗（用户要改的就是设置里的开关/白名单）
+    // 「未注入」徽标：建议态下点击 = 记住地址；否则打开设置窗（用户要改的就是设置里的开关/白名单）
     injectHint = D.getElementById('injectHint');
     if (injectHint) {
       injectHint.addEventListener('click', function () {
+        if (pendingRememberOrigin) {
+          // 一键记住：命令**不接收参数**，宿主自己读主窗口当前 URL 并再验一次
+          // 私网/域名族——安全边界不放宽（详见 Rust 侧 remember_current_origin）。
+          invoke('remember_current_origin').then(function () {
+            showToast('已记住桌面地址，正在重新加载…', 'ok');
+          }).catch(function (err) {
+            showToast(friendlyError(err), 'error');
+          });
+          return;
+        }
         invoke('open_settings_window');
       });
     }

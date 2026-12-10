@@ -246,6 +246,7 @@ fn main() {
             commands::open_tab_menu,
             // 标签栏「有新版本」徽标 → 打开设置窗（只授 titlebar）。
             commands::open_settings_window,
+            commands::remember_current_origin,
             // 全屏按钮（titlebar）与 Esc 退出全屏共用；只授 titlebar。
             commands::set_fullscreen,
             // 设置 → 高级：打开运行日志（路径由宿主解析，不接收任何参数）。

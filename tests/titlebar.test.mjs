@@ -430,6 +430,10 @@ test('纪律：不碰页面内容、高度 32 跨语言一致、授权面精确'
     'allow-tab-suspend',
     'allow-open-tab-menu',
     'allow-open-settings-window',
+    // 2026-12-10：「未注入」徽标的一键记住地址。**无参数**命令——地址由宿主从
+    // 主窗口当前 URL 自读并再验一次（私网/本机/域名族），标题栏改不了它。
+    // 仍然一条应用配置命令都不给（下面那条断言继续挡 get-config / open-url）。
+    'allow-remember-current-origin',
     'allow-set-fullscreen',
   ]);
   assert.ok(!cap.permissions.some((p) => p.includes('get-config') || p.includes('open-url')),

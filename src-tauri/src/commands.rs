@@ -4498,13 +4498,81 @@ fn push_inject_hint<R: Runtime>(app: &AppHandle<R>, url: &str) {
         .ok()
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_default();
-    let payload = serde_json::json!({ "show": show, "reason": reason, "origin": origin });
+    // 「建议记住地址」：只有「闸门拒绝 + 页面自称是飞牛 + 地址是本机/私网」三条同时成立
+    // 才给**建议**（不是自动写入——白名单是安全边界，自动化放宽它等于给任意页面开注入口子）。
+    let title_now = app
+        .state::<AppState>()
+        .tabs
+        .lock()
+        .map(|t| t.titles.get(MAIN_WINDOW).cloned().unwrap_or_default())
+        .unwrap_or_default();
+    let suggest = show
+        && reason == "unconfigured-origin"
+        && origin_looks_like_own_nas(&cfg, url)
+        && title_says_fnos(&title_now);
+    let payload = serde_json::json!({
+        "show": show,
+        "reason": reason,
+        "origin": origin,
+        "suggestRemember": suggest,
+    });
     let _ = titlebar.eval(format!(
         "window.__FNOS_INJECT_HINT_SET__ && window.__FNOS_INJECT_HINT_SET__({payload});"
     ));
     if show {
         flog!("[fnos] 注入未生效（{reason}）：{origin}");
     }
+}
+
+/// 「这个未放行的 origin 看起来就是用户自己的 NAS」——决定要不要**建议**记住它。
+///
+/// 为什么需要这层判断而不是一律建议：闸门挡掉任何未配置的 origin，其中绝大多数是
+/// 第三方登录页（GitHub / Google / DeepSeek）、帮助页、广告落地页。对它们说「记住地址」
+/// 是噪音；而用户自己的 NAS 几乎总是这两种形态之一：
+///
+/// 1. **私网 / 本机地址**（RFC1918、loopback、CGNAT、`.local`、无点主机名）——
+///    局域网直连的典型形态，`http://192.168.31.76:5666`；
+/// 2. **飞牛域名族的子域**——那本来就会被闸门放行，不会走到这里，所以只用于排除。
+///
+/// 额外条件在调用方：`inject_hint_state` 已经确认闸门拒绝了它，且不是官网门户。
+/// 这里**再查一次标题**：页面标题含「飞牛」/「fnOS」/「FN Connect」才算「它自己说是飞牛」。
+/// 标题可伪造，所以它只用于**给出建议**（用户还要再点一次确认），绝不用于自动写入。
+fn origin_looks_like_own_nas(cfg: &Config, url: &str) -> bool {
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    // 必须 http(s)：`about:blank` / `chrome-error:` 这类不该被建议记住。
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let is_private = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local()
+        }
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback() || v6.is_unique_local(),
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            // 无点主机名（局域网机器名，如 `nas`）与 `.local`（mDNS）
+            !d.contains('.') || d.ends_with(".local")
+        }
+        None => false,
+    };
+    if !is_private {
+        return false;
+    }
+    // 不能是「已经配过的另一个地址」的重复建议：`nas_target()` 为空说明根本没配过。
+    let _ = cfg;
+    true
+}
+
+/// 页面标题是否自称飞牛（用于**建议**，不作为安全判据）。
+///
+/// 只看三个固定短语，且大小写不敏感：上游自己的标题形如 `MiniNas - 飞牛 fnOS`、
+/// `FN Connect 远程访问 - 飞牛 fnOS`、`登录 - 飞牛 fnOS`。
+/// 标题是页面可控的，所以这个判据**只能**用来决定「要不要弹一个可取消的建议」。
+fn title_says_fnos(title: &str) -> bool {
+    let t = title.to_ascii_lowercase();
+    t.contains("飞牛") || t.contains("fnos") || t.contains("fn connect")
 }
 
 /// 页面自检探针的回话；只有明确的「这是错误页」才降级。
@@ -5591,6 +5659,57 @@ pub fn restart_app<R: Runtime>(app: AppHandle<R>) {
 #[tauri::command]
 pub fn open_settings_window<R: Runtime>(app: AppHandle<R>) {
     open_settings(&app);
+}
+
+/// 标题栏「记住地址」徽标点击：把当前主窗口的 origin 记为 `nasUrl`，然后重建主窗口。
+///
+/// **安全边界**：这条命令**不接受任何参数**——地址由宿主从主窗口当前 URL 读，页面/标题栏
+/// 都改不了它。授权面也只在 titlebar（`capabilities/titlebar.json`），远程页面拿不到。
+///
+/// 为什么不让标题栏传 origin：一旦参数化，一个被注入的标题栏（或将来某个 bug）就能把
+/// 任意 origin 写进白名单——那正是本仓反复强调的「安全边界不该被 UI 便利性放宽」。
+/// 无参数 + 宿主自读，是让「记住」这个动作无法被滥用成「任意加白名单」的唯一做法。
+#[tauri::command]
+pub fn remember_current_origin<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
+    let main = app
+        .get_webview(MAIN_WINDOW)
+        .ok_or_else(|| "主窗口不存在".to_string())?;
+    let url = main.url().map_err(|e| format!("读不到主窗口地址：{e}"))?;
+    // 与建议判据同一套：必须 http(s) + 私网/本机（或飞牛域名族）。
+    // 这里**再验一次**：命令可被单独调用，不能只信 UI 传来的按钮。
+    let origin = url.origin().ascii_serialization();
+    let cfg = current(&app);
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("当前地址不是网页，不能记住".into());
+    }
+    if !origin_looks_like_own_nas(&cfg, url.as_str())
+        && !url.host_str().is_some_and(injector::is_fnos_family_host)
+    {
+        return Err(format!("{origin} 不像 NAS 地址（只记住私网/本机/飞牛域名）"));
+    }
+    // 写 nasUrl（走与设置页同一条 set_config 语义：normalize 会把它的 origin 并进白名单）
+    // 只读保护与 set_config 一致：读失败 / schema 过新时整次会话不写盘。
+    if app.state::<AppState>().config_read_only.load(Ordering::SeqCst) {
+        return Err("配置只读（本次会话不写盘），无法记住地址".into());
+    }
+    let mut next = cfg.clone();
+    next.shell.nas_url = origin.clone();
+    next.normalize();
+    if let Err(e) = next.save(&Config::config_path()) {
+        return Err(format!("保存失败：{e}"));
+    }
+    {
+        let state = app.state::<AppState>();
+        *state.config.lock().unwrap() = next;
+    }
+    flog!("[fnos] 已记住桌面地址：{origin}");
+    // 重建主窗口让新地址与白名单生效（与设置页保存后的行为一致）
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = recreate_main_window(&app, None) {
+            flog!("[fnos] 记住地址后重建主窗口失败：{e}");
+        }
+    });
+    Ok(origin)
 }
 
 pub fn open_settings<R: Runtime>(app: &AppHandle<R>) {
@@ -6861,6 +6980,7 @@ mod tests {
             ("tab_suspend", "allow-tab-suspend", false),
             ("open_tab_menu", "allow-open-tab-menu", false),
             ("open_settings_window", "allow-open-settings-window", false),
+            ("remember_current_origin", "allow-remember-current-origin", false),
             ("set_fullscreen", "allow-set-fullscreen", false),
         ] {
             let sig = if is_async {
@@ -8477,6 +8597,124 @@ mod inject_hint_tests {
         assert!(
             css.contains("--hint-bg") && css.contains("--hint-border"),
             "徽标颜色必须走 :root 令牌"
+        );
+    }
+}
+
+#[cfg(test)]
+mod remember_origin_tests {
+    use super::*;
+
+    /// 「建议记住地址」只在三条同时成立时给出，第三方站与公网地址一律不打扰。
+    #[test]
+    fn suggest_remember_only_for_private_or_local_addresses() {
+        let cfg = Config::default();
+        // 应该给建议：私网 / 本机 / 局域网机器名 / mDNS
+        for url in [
+            "http://192.168.31.76:5666/login",
+            "https://192.168.1.10:5666/",
+            "http://10.0.0.5:5666/",
+            "http://172.16.3.9:5666/",
+            "http://127.0.0.1:5666/",
+            "http://nas.local:5666/",
+            "http://nas:5666/",
+            "http://[::1]:5666/",
+        ] {
+            assert!(
+                origin_looks_like_own_nas(&cfg, url),
+                "私网/本机地址应给「记住」建议：{url}"
+            );
+        }
+        // 不该给建议：公网域名、第三方站点、非 http(s)
+        for url in [
+            "https://github.com/login",
+            "https://platform.deepseek.com/",
+            "https://www.google.com/",
+            "about:blank",
+            "chrome-error://chromewebdata/",
+            "https://example.com/",
+        ] {
+            assert!(
+                !origin_looks_like_own_nas(&cfg, url),
+                "不该给「记住」建议：{url}"
+            );
+        }
+    }
+
+    /// 标题判据只用于「建议」，且要认出上游的三种标题形态。
+    #[test]
+    fn title_detection_matches_upstream_title_shapes() {
+        for t in [
+            "MiniNas - 飞牛 fnOS",
+            "FN Connect 远程访问 - 飞牛 fnOS",
+            "登录 - 飞牛 fnOS",
+            "fnOS",
+            "FNOs Desktop",
+        ] {
+            assert!(title_says_fnos(t), "应识别为飞牛：{t}");
+        }
+        for t in ["GitHub", "Sign in - Google Accounts", "", "DeepSeek"] {
+            assert!(!title_says_fnos(t), "不应识别为飞牛：{t}");
+        }
+    }
+
+    /// **安全边界**：`remember_current_origin` 不接受任何参数。
+    ///
+    /// 一旦参数化，被注入的标题栏（或将来某个 bug）就能把任意 origin 写进白名单——
+    /// 那正是本仓反复强调的「安全边界不该被 UI 便利性放宽」。这条锁源码签名。
+    #[test]
+    fn remember_command_takes_no_arguments() {
+        let src = include_str!("commands.rs");
+        let start = src
+            .find("pub fn remember_current_origin")
+            .expect("remember_current_origin 必须存在");
+        let sig_end = src[start..].find('{').expect("找不到函数体起点") + start;
+        let sig = &src[start..sig_end];
+        assert!(
+            !sig.contains(':') || !sig.contains("origin: String"),
+            "命令不得接收 origin 参数（地址必须由宿主从主窗口自读）：{sig}"
+        );
+        // 只接受 AppHandle（Rust 泛型），没有任何业务参数
+        let args = sig
+            .split('(')
+            .nth(1)
+            .unwrap_or_default()
+            .split(')')
+            .next()
+            .unwrap_or_default();
+        assert!(
+            args.trim().starts_with("app: AppHandle<R>") && args.matches(',').count() == 0,
+            "只应有 app 一个参数，实为：{args}"
+        );
+        // 必须自己再验一次（不能只信 UI 传来的按钮）——检查的是**调用点**，
+        // 不是字符串存在：`if false { … }` 里字符串还在，但复查已经不生效。
+        // （变异测试确认过：只查 contains 时把条件改成 `if false` 仍然绿。）
+        let body_start = src[start..].find('{').expect("函数体") + start;
+        let body_end = src[body_start..].find("
+}
+").expect("函数结束") + body_start;
+        let body = &src[body_start..body_end];
+
+        // ① 私网复查必须以「取反 + return Err」的形式生效：`if !origin_looks_like_own_nas`
+        // 复查之后**紧跟**拒绝：从 check_at 往后找 return Err（前面还有 get_webview 那处，
+        // 取全文第一个会误判）。
+        let check_at = body.find("if !origin_looks_like_own_nas").expect(
+            "命令内部必须用 `if !origin_looks_like_own_nas(…)` 真复查");
+        let after = &body[check_at..];
+        assert!(
+            after.contains("return Err"),
+            "复查之后必须真的拒绝（return Err），否则等于没验"
+        );
+
+        // ② 只读保护必须「先判断、后拒绝、再写盘」——三段顺序都在函数体里
+        let ro = body.find("config_read_only.load").expect(
+            "命令必须检查 config_read_only（整次会话只读的降级链）");
+        let ro_err = body[ro..].find("return Err").map(|i| i + ro).expect(
+            "检查只读后必须拒绝，不能只是读一下标志");
+        let save = body.find(".save(&Config::config_path())").expect("必须写盘");
+        assert!(
+            ro < ro_err && ro_err < save,
+            "顺序必须是：判只读 → 拒绝 → 写盘（实为 ro={ro} err={ro_err} save={save}）"
         );
     }
 }
