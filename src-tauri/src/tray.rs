@@ -335,6 +335,10 @@ fn verify_shell<R: Runtime>(_app: &AppHandle<R>) {}
 /// 用户/维护者才能判断是不是 UIPI 的完整性不匹配（低 IL 进程无法向高 IL 的
 /// explorer 注册通知图标）。取不到就返回 "未知"，绝不让诊断本身成为失败点。
 #[cfg(windows)]
+pub fn integrity_label_for_log() -> &'static str {
+    process_integrity_label()
+}
+
 fn process_integrity_label() -> &'static str {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
