@@ -36,6 +36,26 @@
   --r4: 16px;
   --r-pill: 999px;
 
+  /* ---- 刻度外的取值：全部集中在这里，规则里不许再出现 px 字面量 ----
+   *
+   * 为什么需要这一组：4 的刻度对「1px 边框旁的贴合缝隙」与「控件高的一半」这类
+   * **几何派生值**并不合适——取 4 会把相邻元素撑开 2px，取 0 会粘死；22px 高的胶囊
+   * 开关，圆角必然是 11px，写成 4 的倍数就不再是胶囊。
+   *
+   * 纪律：这些是「有名字的常量」，不是散落在规则里的魔法值。`tests/settings-page.test.mjs`
+   * 的 UI-1 用例扫描 `:root` 之外的所有 padding / margin / gap / border-radius，
+   * 出现 px 字面量即红。要加新值就加在这里，并写清它为什么不是 4 的倍数。 */
+  --s-hair: 2px;      /* 贴合缝隙：导航项之间 / 分段控件内衬 / 命中高亮四周 */
+  --s-snug: 6px;      /* 紧凑控件纵向内衬 / 小号下拉横向内衬 */
+  --s-tight: 10px;    /* 紧凑输入框横向内衬 */
+  --s-pill-y: 3px;    /* 药丸标签纵向内衬 */
+  --s-pill-x: 9px;    /* 药丸标签横向内衬 */
+  --s-seg-y: 5px;     /* 分段控件按钮纵向内衬 */
+  --s-ctl-x: 14px;    /* 分段按钮 / 主按钮的横向内衬（两种控件要同宽才对得齐） */
+  --s-btn-y: 7px;     /* 主按钮纵向内衬（比分段按钮高 2px：它多一条 1px 边框） */
+  --r-half: 3px;      /* 6px 高进度条 / 行内命中高亮的半高圆角 */
+  --r-switch: 11px;   /* 22px 高开关的半高圆角（= 高度的一半，胶囊形） */
+
   /* ---------------- 字号刻度 ---------------- */
   --fs-xs: 11px;
   --fs-sm: 12px;
@@ -108,7 +128,7 @@ body {
   overflow-x: hidden;
 }
 
-.nav { display: flex; flex-direction: column; gap: 2px; }
+.nav { display: flex; flex-direction: column; gap: var(--s-hair); }
 .nav-item {
   display: flex; align-items: center; gap: var(--s2);
   padding: var(--s2) var(--s3); border: 0; border-radius: var(--r2);
@@ -141,6 +161,30 @@ body {
 }
 .panel { display: none; max-width: 820px; }
 .panel.active { display: block; }
+
+/* 卡片头（UI-2）：标题 + 一句说明。
+ *
+ * 为什么需要：没有它时同一分页里十几行开关连成一串（通用页 13 行），用户看不出分组。
+ *
+ * 层次靠**对比**而不是靠加粗堆叠（第一版拿 --fs-sm/--muted 试过，和 .row-desc
+ * 几乎一样，等于没分层）：
+ *   · 字号比 .row-title（--fs-md）小一档但比说明（--fs-sm）明确，且首字母大写式小字距；
+ *   · 底色抬一档（--field 比 --card 稍亮），区块感来自背景而不是字号；
+ *   · 上方留白 --s4 大于行内 --s3，把组与组切开。
+ * 颜色全部走 :root 令牌（UI-4 门禁会拦硬编码）。 */
+.card-head {
+  display: flex; align-items: baseline; gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  background: var(--field);
+  border-bottom: 1px solid var(--row-border);
+}
+.card-head-title {
+  font-size: var(--fs-sm); font-weight: 600; letter-spacing: .06em;
+  color: var(--text); white-space: nowrap;
+}
+.card-head-desc { font-size: var(--fs-xs); color: var(--faint); min-width: 0; }
+/* 有 card-head 时，紧跟其后的第一行不再画上边框（否则双线）。 */
+.card-head + .row { border-top: 0; }
 
 /* 分区头：标题 + 一句说明 + 右侧动作，三段式里最高的一层。 */
 .panel-head {
@@ -183,7 +227,7 @@ h1 { margin: 0; font-size: var(--fs-hero); font-weight: 600; letter-spacing: .2p
 
 .switch {
   width: 38px; height: 22px; flex: none;
-  border: 0; border-radius: 11px; padding: 0;
+  border: 0; border-radius: var(--r-switch); padding: 0;
   background: var(--line-strong); cursor: pointer; position: relative;
   transition: background .16s ease;
 }
@@ -202,7 +246,7 @@ h1 { margin: 0; font-size: var(--fs-hero); font-weight: 600; letter-spacing: .2p
 /* ---------- 设置搜索 ---------- */
 /* 注意选择器要压过后面的 `.input.text { width:320px }`（同特异度，后者在文件后面），
  * 否则搜索框固定 320px，把 187px 宽的侧栏撑出横向滚动条。 */
-.search-box { flex: none; padding: 0 2px var(--s3); }
+.search-box { flex: none; padding: 0 var(--s-hair) var(--s3); }
 .search-box .input.text { width: 100%; }
 .content.searching .panel { display: block; }
 /* 搜索时没有命中的分页由 JS 设 hidden；上面的 display:block 会盖掉 UA 的 [hidden]，
@@ -214,7 +258,7 @@ h1 { margin: 0; font-size: var(--fs-hero); font-weight: 600; letter-spacing: .2p
 /* 搜索命中：只给命中的片段上色，不改变行的其它文本。 */
 mark.hit {
   background: var(--hit-bg); color: var(--text);
-  border-radius: 3px; padding: 0 1px;
+  border-radius: var(--r-half); padding: 0 1px;
 }
 
 /* 搜索无结果：所有分页都空了也要有一句话，不能只剩一片空白。 */
@@ -237,6 +281,11 @@ mark.hit {
 .nas-profile-name { font-size: var(--fs-md); color: var(--text); }
 .nas-profile-url {
   font: var(--fs-xs)/1.5 var(--mono); color: var(--faint);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 上次登录的账号名：与 URL 同一行高，但用正文色——它比地址更重要（用户靠它认账号） */
+.nas-profile-account {
+  font-size: var(--fs-xs); color: var(--muted); margin-top: var(--s-hair);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .nas-profile-item.active .nas-profile-name { color: var(--accent-text); }
@@ -272,12 +321,12 @@ mark.hit {
 .welcome-actions { display: flex; justify-content: flex-end; gap: var(--s3); }
 
 .segmented {
-  display: inline-flex; gap: 2px; padding: 2px;
+  display: inline-flex; gap: var(--s-hair); padding: var(--s-hair);
   background: var(--field); border: 1px solid var(--line); border-radius: var(--r2);
 }
 .segmented button {
   border: 0; background: none; color: var(--muted);
-  font: inherit; font-size: var(--fs-sm); padding: 5px 14px; border-radius: var(--r1); cursor: pointer;
+  font: inherit; font-size: var(--fs-sm); padding: var(--s-seg-y) var(--s-ctl-x); border-radius: var(--r1); cursor: pointer;
 }
 .segmented button:hover { color: var(--text); }
 .segmented button.on { background: var(--chip); color: var(--on-strong); }
@@ -285,9 +334,22 @@ mark.hit {
 .input {
   background: var(--field); border: 1px solid var(--line); border-radius: var(--r2);
   color: var(--text); font: inherit; font-size: var(--fs-sm);
-  padding: 6px 10px; outline: none;
+  padding: var(--s-snug) var(--s-tight); outline: none;
 }
 .input:focus { border-color: var(--accent); }
+/* UI-5：`:focus` 只改 1px 边框色，深底上几乎看不出焦点在哪，键盘用户会迷路。
+ * 这里加 `:focus-visible` 环——鼠标点击不触发，只有键盘 Tab 会，不打扰鼠标用户。
+ * 对比度：--accent（#4462f5）在 card（#16171a）上 3.68:1，满足 WCAG 非文本 3:1。 */
+.input:focus-visible,
+.input.code:focus-visible,
+.segmented button:focus-visible,
+.swatch:focus-visible,
+.swatch-custom:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* 开关本身是 22px 高的胶囊，2px 环 + 2px 偏移会压到相邻文字；收窄偏移。 */
+.segmented button:focus-visible { outline-offset: 1px; }
 .input.num { width: 76px; text-align: right; }
 .input.text { width: 320px; }
 .input:disabled { opacity: .55; cursor: not-allowed; }
@@ -295,7 +357,7 @@ mark.hit {
 
 .btn {
   border: 1px solid var(--line-strong); background: var(--field-raised); color: var(--text);
-  font: inherit; font-size: var(--fs-sm); padding: 7px 14px; border-radius: var(--r2); cursor: pointer;
+  font: inherit; font-size: var(--fs-sm); padding: var(--s-btn-y) var(--s-ctl-x); border-radius: var(--r2); cursor: pointer;
   white-space: nowrap;
 }
 .btn:hover { background: var(--field-hover); }
@@ -308,7 +370,7 @@ mark.hit {
 .btn:disabled { opacity: .45; cursor: not-allowed; filter: none; }
 
 .pill {
-  display: inline-block; padding: 3px 9px; border-radius: var(--r-pill);
+  display: inline-block; padding: var(--s-pill-y) var(--s-pill-x); border-radius: var(--r-pill);
   background: var(--field-hover); border: 1px solid var(--line-strong);
   font-size: var(--fs-xs); color: var(--muted); white-space: nowrap;
 }
@@ -328,10 +390,10 @@ mark.hit {
 /* ---------------- 更新进度 ---------------- */
 
 .progress { margin-top: var(--s3); max-width: 460px; }
-.progress-bar { height: 6px; border-radius: 3px; background: var(--field); overflow: hidden; }
+.progress-bar { height: 6px; border-radius: var(--r-half); background: var(--field); overflow: hidden; }
 .progress-bar span {
   display: block; height: 100%; width: 0;
-  background: var(--accent); border-radius: 3px;
+  background: var(--accent); border-radius: var(--r-half);
   transition: width .2s linear;
 }
 /* 总量未知：一段来回移动的滑块，不伪装成「快下载完了」。 */
@@ -379,7 +441,7 @@ mark.hit {
 .check input { accent-color: var(--accent); margin: 0; }
 .select-sm {
   background: var(--field); border: 1px solid var(--line); border-radius: var(--r1);
-  color: var(--text); font: inherit; font-size: var(--fs-xs); padding: var(--s1) 6px; max-width: 150px;
+  color: var(--text); font: inherit; font-size: var(--fs-xs); padding: var(--s1) var(--s-snug); max-width: 150px;
 }
 
 /* 列表/分页空态：统一一句话，别留给用户一片空白。 */
@@ -412,7 +474,7 @@ mark.hit {
 .conn-latency { color: var(--muted); font-variant-numeric: tabular-nums; }
 .conn-stage {
   display: flex; align-items: baseline; gap: var(--s2);
-  padding: 2px 0; font-size: var(--fs-sm);
+  padding: var(--s-hair) 0; font-size: var(--fs-sm);
 }
 .conn-name { width: 44px; flex: none; color: var(--muted); }
 .conn-state { flex: none; }
