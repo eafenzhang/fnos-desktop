@@ -146,6 +146,28 @@ impl WindowGeom {
 pub struct NasProfile {
     pub name: String,
     pub url: String,
+    /// 这个地址上次登录的账号名（**只记名字，不存密码**）。
+    ///
+    /// 用途（2026-12-10 用户要求「登录过的账号要保存好」）：
+    /// - 设置页地址簿里显示「上次用 xx 登录」，帮用户认出这台 NAS 用哪个号；
+    /// - 未来「同地址多账号」切换时作为账号列表的最小单位
+    ///   （每个 `NasProfile` = 一个地址 + 一个账号）。
+    ///
+    /// **为什么只记名字**：登录凭据（会话 cookie）由 WebView2 自己管理并持久化在
+    /// 用户数据目录里——那是唯一能真正「自动登录」的机制，本壳不需要也不应该复制它。
+    /// 本壳**不保存密码**：一旦落盘就等于把凭据明文放进一个 JSON，收益（省一次输入）
+    /// 远小于风险（配置目录被同步/备份/误传）。
+    pub account: String,
+    /// 独立的 WebView2 用户数据目录名（**只允许安全字符**；空 = 用默认目录）。
+    ///
+    /// 用途（2026-12-10 用户要求「同地址多账号」）：同一 host 的不同账号默认共用一份
+    /// WebView2 登录态（cookie 按域存），换号必须重新登录。给每个账号一个独立目录后，
+    /// 两个账号的 cookie 互不覆盖，切换地址簿条目等于切账号。
+    ///
+    /// **安全约束**：这个名字会拼进 `%LOCALAPPDATA%\com.fnos.desktop\profiles\<name>`，
+    /// 所以 `normalize` 只接受 `[A-Za-z0-9_-]`，其余字符一律剔除；
+    /// 空串表示「用默认目录」（与加这个字段之前完全一致，老配置无迁移成本）。
+    pub profile_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -177,6 +199,21 @@ pub struct ShellConfig {
     /// 上限 1440（一天）：手改配置写成天文数字没有意义，`normalize` 会夹住。
     /// 与 `dock_auto_hide` 同一条通道下发（载荷 + 免刷新推送），不需要重建窗口。
     pub keep_alive_minutes: u32,
+    /// 后台标签**自动休眠**的闲置分钟数（0 = 关闭，默认 0）。
+    ///
+    /// 为什么需要（2026-12-10 用户要求）：每个标签是一个完整 WebView2 实例，内存随标签数
+    /// 线性增长（实测 4 标签 758 MB / 10 个进程）。此前休眠只能从标签右键菜单**手动**触发，
+    /// 用户开了十几个标签后不会记得逐个休眠。
+    ///
+    /// 判据：**非激活**标签连续闲置超过 N 分钟就 `TrySuspend`；切回时 `activate_tab`
+    /// 已有自动 Resume，无需额外处理。只对 `tab-*` 生效——`main`（桌面本体，承载保活与
+    /// 状态槽）与 `titlebar` 永不自动休眠（`tab_suspend` 里已有同样的守卫）。
+    ///
+    /// 为什么默认 0（关）：休眠会让后台标签停止播放音频/轮询，属于可感知的行为改变，
+    /// 宁可让用户显式打开。
+    ///
+    /// 上限 1440（一天），与 `keep_alive_minutes` 同一套夹取纪律。
+    pub auto_suspend_minutes: u32,
     /// T14d：检查更新的**下载加速镜像前缀**（默认空 = 直连 GitHub）。
     ///
     /// 为什么需要：Release 资产的下载域名（github.com → objects.githubusercontent.com）
@@ -233,6 +270,19 @@ pub struct ShellConfig {
     pub window: WindowGeom,
 }
 
+impl ShellConfig {
+    /// 测试助手：塞一条地址簿条目（normalize 的净化逻辑靠它驱动）。
+    #[cfg(test)]
+    pub fn nas_profile_dir_for_test(&mut self, url: &str, dir: &str) {
+        self.nas_profiles.push(NasProfile {
+            name: "t".into(),
+            url: url.into(),
+            account: String::new(),
+            profile_dir: dir.into(),
+        });
+    }
+}
+
 impl Default for ShellConfig {
     fn default() -> Self {
         Self {
@@ -243,6 +293,7 @@ impl Default for ShellConfig {
             close_to_tray: true,
             dock_auto_hide: false,
             keep_alive_minutes: 10,
+            auto_suspend_minutes: 0,
             update_mirror_prefix: String::new(),
             update_proxy: String::new(),
             ignore_certificate_errors: false,
@@ -365,12 +416,12 @@ pub struct KeyChannel {
     pub consumer: &'static str,
 }
 
-/// 47 个配置键的生效通道总表（顺序按契约 §2）。
+/// 48 个配置键的生效通道总表（契约 §2 的 47 键 + 2026-12-10 新增的后台标签自动休眠）。
 ///
 /// **本轮（BE-2）只建表 + 加锁**：接入 `payload_changed` / 前端提示是下一轮，因此这三项
 /// 在非测试构建里暂时没有读者，显式 `allow(dead_code)` 而不是把它们藏起来。
 #[allow(dead_code)]
-pub const CONFIG_KEY_CHANNELS: [KeyChannel; 47] = [
+pub const CONFIG_KEY_CHANNELS: [KeyChannel; 48] = [
     // 根段（1）
     KeyChannel { key: "schemaVersion", channel: ApplyChannel::PersistedOnly, consumer: "config.rs 加载分支" },
     // mods（25）
@@ -411,6 +462,8 @@ pub const CONFIG_KEY_CHANNELS: [KeyChannel; 47] = [
     KeyChannel { key: "shell.closeToTray", channel: ApplyChannel::Immediate, consumer: "commands.rs close_to_tray" },
     KeyChannel { key: "shell.dockAutoHide", channel: ApplyChannel::Immediate, consumer: "commands.rs apply_to_page" },
     KeyChannel { key: "shell.keepAliveMinutes", channel: ApplyChannel::Immediate, consumer: "commands.rs apply_to_page" },
+    // 自动休眠的扫描线程只在启动时按配置决定是否起；改值后需重启才换线程。
+    KeyChannel { key: "shell.autoSuspendMinutes", channel: ApplyChannel::NextLaunch, consumer: "main.rs spawn_auto_suspend_worker" },
     KeyChannel { key: "shell.updateMirrorPrefix", channel: ApplyChannel::Immediate, consumer: "updater.rs run_check" },
     KeyChannel { key: "shell.updateProxy", channel: ApplyChannel::Immediate, consumer: "updater.rs run_check" },
     KeyChannel { key: "shell.ignoreCertificateErrors", channel: ApplyChannel::RestartApp, consumer: "commands.rs additional_browser_args" },
@@ -941,7 +994,27 @@ fn sanitize_nas_profiles_field(obj: &mut Map<String, Value>, key: &str) {
                     if url.is_empty() {
                         return None;
                     }
-                    Some(serde_json::json!({ "name": name, "url": url }))
+                    // account：只记账号名（不存密码）。截断到 64 字符，控制字符按空白折掉，
+                    // 与其他自由文本字段同一纪律（页面可控文本不能带进配置文件里乱长）。
+                    let raw_account =
+                        o.get("account").and_then(Value::as_str).unwrap_or("");
+                    let account: String = raw_account
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect::<String>()
+                        .trim()
+                        .chars()
+                        .take(64)
+                        .collect();
+                    let raw_dir = o.get("profileDir").and_then(Value::as_str).unwrap_or("");
+                    let profile_dir: String = raw_dir
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .take(48)
+                        .collect();
+                    Some(serde_json::json!({
+                        "name": name, "url": url, "account": account, "profileDir": profile_dir
+                    }))
                 })
                 .collect::<Vec<Value>>(),
         ),
@@ -1168,7 +1241,16 @@ impl Config {
                     .map(str::to_string)
                     .unwrap_or_else(|| "NAS".into());
             }
-            profiles.push(NasProfile { name, url });
+            let account: String = profile.account.trim().chars().take(64).collect();
+            // profile_dir 会拼进文件系统路径：只留 [A-Za-z0-9_-]，其余剔除（含 . / \ :
+            // 与空白），再截断 48。这样既挡路径穿越（`..\`、`/etc`），也挡非法文件名。
+            let profile_dir: String = profile
+                .profile_dir
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(48)
+                .collect();
+            profiles.push(NasProfile { name, url, account, profile_dir });
             if profiles.len() >= 8 {
                 break;
             }
@@ -1183,6 +1265,9 @@ impl Config {
         // 保活心跳间隔的上限（T14c）：手改配置写成天文数字没有意义，夹到一天。
         if self.shell.keep_alive_minutes > 1440 {
             self.shell.keep_alive_minutes = 1440;
+        }
+        if self.shell.auto_suspend_minutes > 1440 {
+            self.shell.auto_suspend_minutes = 1440;
         }
         // 更新代理 / 镜像前缀只做「形状卫生」：去空白；超长（手改配置塞了一整段文本）
         // 直接清空，具体的 URL 合法性在 updater 使用点校验（错误文案更贴近使用场景）。
@@ -1353,6 +1438,40 @@ mod tests {
     ///（`load_reports_recovery_from_backup`）。生产代码走 `Config::load_with_report`。
     fn load(path: &Path) -> Config {
         Config::load_with_report(path).0
+    }
+
+    /// `sanitize_nas_profiles_field` 是**JSON 入口**的净化（手改 config.json、旧版本
+    /// 写入的值都走这里），此前没有直接测试。它负责两件事，都必须逐条验证：
+    /// ① 丢掉没有 url 的条目；② 把 `profileDir` 过滤成 `[A-Za-z0-9_-]`
+    ///（这个值会拼进 `profiles\<name>`，不过滤就等于给了路径穿越入口）。
+    #[test]
+    fn nas_profiles_sanitize_filters_profile_dir_from_json() {
+        let mut shell = Map::new();
+        shell.insert(
+            "nasProfiles".into(),
+            serde_json::json!([
+                { "name": "good", "url": "http://192.168.1.10:5666/", "account": "alice",
+                  "profileDir": "nas-1" },
+                { "name": "traversal", "url": "http://192.168.1.11:5666/",
+                  "profileDir": r"../..\Windows\evil" },
+                { "name": "no-url", "profileDir": "x" }
+            ]),
+        );
+        sanitize_nas_profiles_field(&mut shell, "nasProfiles");
+        let arr = shell.get("nasProfiles").and_then(Value::as_array).expect("应是数组");
+        assert_eq!(arr.len(), 2, "没有 url 的条目必须被丢掉");
+        assert_eq!(arr[0]["profileDir"], "nas-1", "合法值原样保留");
+        // 路径穿越 + 非法字符必须被白名单剔除
+        let dir = arr[1]["profileDir"].as_str().unwrap_or_default();
+        assert!(
+            dir.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "profileDir 必须是白名单字符，实为 {dir:?}"
+        );
+        // 反斜杠用 raw string：字符字面量在这里容易被转义规则坑。
+        assert!(
+            !dir.contains("..") && !dir.contains('/') && !dir.contains(r"\"),
+            "不得保留路径片段，实为 {dir:?}"
+        );
     }
 
     #[test]
@@ -2791,7 +2910,7 @@ mod tests {
     /// L1：表长 47、`key` 唯一、无未知段前缀，且 6 条通道的条数与会话契约 §2 的计数一致。
     #[test]
     fn key_channel_table_is_complete_and_unique() {
-        assert_eq!(CONFIG_KEY_CHANNELS.len(), 47, "契约 §2 的 47 键，不多不少");
+        assert_eq!(CONFIG_KEY_CHANNELS.len(), 48, "契约 §2 的 47 键 + 自动休眠 1 键");
         let mut seen = std::collections::BTreeSet::new();
         for kc in CONFIG_KEY_CHANNELS.iter() {
             assert!(seen.insert(kc.key), "重复登记：{}", kc.key);
@@ -2821,7 +2940,7 @@ mod tests {
         assert_eq!(count(ApplyChannel::Immediate), 29, "即时");
         assert_eq!(count(ApplyChannel::ReloadMain), 6, "主窗口重建");
         assert_eq!(count(ApplyChannel::RestartApp), 3, "需重启");
-        assert_eq!(count(ApplyChannel::NextLaunch), 4, "下次启动");
+        assert_eq!(count(ApplyChannel::NextLaunch), 5, "下次启动");
         assert_eq!(count(ApplyChannel::NextDocument), 1, "下次文档");
         assert_eq!(count(ApplyChannel::PersistedOnly), 4, "仅持久化");
     }
@@ -2858,7 +2977,7 @@ mod tests {
         let value = serde_json::to_value(Config::default()).expect("默认配置必须可序列化");
         let mut derived = std::collections::BTreeSet::new();
         expand(&value, "", 0, &mut derived);
-        assert_eq!(derived.len(), 47, "默认配置展开后应恰好 47 个键：{derived:?}");
+        assert_eq!(derived.len(), 48, "默认配置展开后应恰好 48 个键（含自动休眠）：{derived:?}");
 
         let table: std::collections::BTreeSet<&str> =
             CONFIG_KEY_CHANNELS.iter().map(|kc| kc.key).collect();
@@ -2882,8 +3001,8 @@ mod tests {
             .collect();
         assert_eq!(
             keys.len(),
-            35,
-            "设置页 data-patch 控件应为 35 个（源码里第 36 处只是注释）"
+            36,
+            "设置页 data-patch 控件应为 36 个（2026-12-10 新增后台标签自动休眠；另 1 处是注释）"
         );
         for key in keys {
             let kc = CONFIG_KEY_CHANNELS

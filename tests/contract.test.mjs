@@ -155,3 +155,45 @@ test('跨语言：应用项通道的 type 集合（report.rs == app.js == shim.j
     `TITLES 只允许出现在 isAppItemsType 与 REPORT_TYPES 里：${JSON.stringify(titlesLines)}`
   );
 });
+
+test('跨语言：飞牛域名族清单（injector::FNOS_FAMILY_DOMAINS == content-script 的签名正则）', () => {
+  // 这是本仓**最后一处**没有机器校验的镜像判据（架构基线 P0-1 第 3 份）：
+  // - 页面侧闸门用 `injector::FNOS_FAMILY_DOMAINS` 生成正则（**放行**载荷）；
+  // - 上游 `content-script.js` 的 `hasFnOSSignature` 用另一份字面量正则（**决定自己装不装**）。
+  // 两份清单一旦分叉，表现是「闸门放行了，上游自己不注入」或反过来——都极难查
+  // （状态条说已识别、页面却是原生样式）。这里把两份清单钉成集合相等。
+  const rm = INJECTOR_RS.match(
+    /pub const FNOS_FAMILY_DOMAINS: \[&str; (\d+)\] = \[([^\]]+)\];/
+  );
+  assert.ok(
+    rm,
+    'injector.rs 必须有 `pub const FNOS_FAMILY_DOMAINS: [&str; N] = […];`（清单只有一处）'
+  );
+  const declared = Number(rm[1]);
+  const rustDomains = [...rm[2].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(rustDomains.length, declared, '声明的长度必须与元素个数一致（防漏写一个）');
+  assert.equal(declared, 4, '域名族恰好 4 个（上游同一份清单）');
+
+  // 上游那一侧：从 hasFnOSSignature 里读出 `(\.fnnas\.cn)$|…` 这串正则。
+  const snip = read('../src-tauri/assets/fnos-mods/content-script.js');
+  const fn = snip.match(/function hasFnOSSignature\(\) \{([\s\S]*?)\n {2}\}/);
+  assert.ok(fn, 'content-script.js 必须有 hasFnOSSignature');
+  const re = fn[1].match(/const domainRegex = \/(.+?)\/i;/);
+  assert.ok(re, 'hasFnOSSignature 必须有 `/…/i` 形式的 domainRegex');
+  // 只要 `(\.domain\.tld)$` 这种固定形状：去掉分组与锚点，再把 `\.` 还原成 `.`
+  // （正则源码里的反斜杠要按字面量匹配，所以源码里两个反斜杠 = 测试正则里的一个）。
+  const upstreamDomains = [...re[1].matchAll(/\(\\\.([a-z0-9.\\-]+)\)\$?/g)].map((m) =>
+    m[1].replace(/\\/g, '')
+  );
+  assert.ok(upstreamDomains.length > 0, '上游正则里必须能解析出域名（形状变了就更新本锁）');
+
+  assert.deepEqual(
+    [...rustDomains].sort(),
+    [...upstreamDomains].sort(),
+    '闸门放行集合必须与上游签名判据逐项相等：任一侧增删域名都会让两处判据分叉'
+  );
+  // 裸域不得出现在闸门清单里（上游正则也要求前导点，两边同义）
+  for (const d of rustDomains) {
+    assert.ok(!d.startsWith('.'), `FNOS_FAMILY_DOMAINS 里的域名不得带前导点：${d}`);
+  }
+});

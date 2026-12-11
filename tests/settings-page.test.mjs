@@ -333,7 +333,10 @@ test('视觉：颜色只在 :root 变量里，正文对比度不低于 AA 4.5:1'
   const CSS = read('../ui/settings/settings.css');
   const root = CSS.match(/:root\s*\{([\s\S]*?)\n\}/);
   assert.ok(root, ':root 颜色/刻度 token 块必须存在');
-  const outside = CSS.replace(root[0], '');
+  // 先剥注释再扫：注释里提到色值是在解释「为什么用这个 color token」
+  // （例如「--accent #4462f5 在 card 上 3.68:1」），它不是渲染用的硬编码。
+  // 不剥注释会把说明文字当成违规——那是测试的缺陷，不是样式的。
+  const outside = CSS.replace(root[0], '').replace(/\/\*[\s\S]*?\*\//g, '');
   assert.ok(!/#[0-9a-f]{3,8}\b/i.test(outside), '色值不得写死在 :root 之外');
   assert.ok(!/rgba?\(/.test(outside), 'rgba() 不得写死在 :root 之外');
 
@@ -801,6 +804,8 @@ const EXPECTED_CHANNELS = {
   'shell.closeToTray': 'now',
   'shell.dockAutoHide': 'now',
   'shell.keepAliveMinutes': 'now',
+  // 2026-12-10：后台标签自动休眠（扫描线程在启动时按配置起，改值需重启）
+  'shell.autoSuspendMinutes': 'next-launch',
   'shell.updateMirrorPrefix': 'now',
   'shell.updateProxy': 'now',
   'shell.ignoreCertificateErrors': 'restart',
@@ -814,14 +819,16 @@ const EXPECTED_CHANNELS = {
   'shell.window': 'persisted',
 };
 
-test('生效通道：KEY_CHANNELS 覆盖契约 47 键，逐键一致', () => {
-  assert.equal(Object.keys(page.KEY_CHANNELS).length, 47, '必须登记 47 个键');
+test('生效通道：KEY_CHANNELS 覆盖契约 47 键 + 自动休眠，逐键一致', () => {
+  assert.equal(Object.keys(page.KEY_CHANNELS).length, 48,
+    '必须登记 48 个键（契约 §2 的 47 + 2026-12-10 新增的后台标签自动休眠）');
   assert.deepEqual(page.KEY_CHANNELS, EXPECTED_CHANNELS, '镜像表必须与契约 §2 逐键一致');
   const counts = {};
   for (const ch of Object.values(EXPECTED_CHANNELS)) counts[ch] = (counts[ch] || 0) + 1;
   assert.deepEqual(counts, {
-    now: 29, reload: 6, restart: 3, 'next-launch': 4, 'next-document': 1, persisted: 4,
-  }, '通道计数必须与契约 §2 一致');
+    // next-launch 从 4 变 5：新增的后台标签自动休眠（扫描线程在启动时按配置起）。
+    now: 29, reload: 6, restart: 3, 'next-launch': 5, 'next-document': 1, persisted: 4,
+  }, '通道计数必须与契约 §2 一致（+ 自动休眠 1 键）');
 });
 
 test('生效通道：五类各取真实键，文案与按钮符合契约 §5', () => {
@@ -855,7 +862,7 @@ test('生效通道：now 不出徽标，「立即重启」只对 restart 出现'
 
 test('生效通道：有控件的键必须登记且不是仅持久化', () => {
   const keys = [...new Set([...HTML.matchAll(/data-patch="([^"]+)"/g)].map((m) => m[1]))];
-  assert.equal(keys.length, 35, 'data-patch 应仍是 35 个键');
+  assert.equal(keys.length, 36, 'data-patch 应为 36 个键（含后台标签自动休眠）');
   for (const key of keys) {
     assert.ok(page.KEY_CHANNELS[key], `${key} 有控件但没登记通道`);
     assert.notEqual(page.KEY_CHANNELS[key], 'persisted', `${key} 有控件却是仅持久化`);
@@ -1008,4 +1015,279 @@ test('完美图标：宿主带截断元数据时显示「仅加载前 N 项，�
     { truncated: true, totalCount: 500, shownCount: 2, reason: 'channel-budget' });
   assert.ok(PAGE.includes('仅加载前 ${state.iconTruncation.shownCount} 项'), '横幅文案要带已加载项数');
   assert.ok(HTML.includes('id="iconItemsBanner"'), '横幅节点必须存在');
+});
+
+// ---------- 纯函数层与 Rust 同义（`settings-pure.js` 拆分后的三条锁） ----------
+//
+// 这些函数是 Rust 规则的 JS 镜像。此前混在 2100 行的 DOM 文件里，只能靠「读代码」保证
+// 两侧不漂移；现在抽到 settings-pure.js（零 DOM / 零 IPC），可以逐条钉住同义关系。
+
+test('Rust 同义 · originOf 与 Url::origin() 同形状（小写 host、保留非默认端口、去尾斜杠与路径）', () => {
+  // 与 `url::Url::origin().ascii_serialization()` 的对齐点：
+  //   · host 一律小写；· 默认端口（http:80 / https:443）不出现；
+  //   · 非默认端口保留；· 不含路径、查询、片段；· 非 http(s) 一律拒绝。
+  assert.equal(page.originOf('https://NAS.Example.COM:5666/webui?a=1#x'), 'https://nas.example.com:5666');
+  assert.equal(page.originOf('HTTPS://NAS.LOCAL/'), 'https://nas.local');
+  assert.equal(page.originOf('http://nas.local:80/x'), 'http://nas.local');
+  assert.equal(page.originOf('https://nas.local:443/x'), 'https://nas.local');
+  // Rust 侧同样的形状（`Url::parse("https://NAS.Example.COM:5666/webui").origin()`）
+  assert.equal(page.originOf('   https://nas.local:5666   '), 'https://nas.local:5666', '必须 trim');
+  for (const bad of ['', 'not a url', 'javascript:alert(1)', 'file:///C:/x', 'about:blank', 'chrome-error://chromewebdata/']) {
+    assert.equal(page.originOf(bad), '', `必须给空串：${bad}`);
+  }
+});
+
+test('Rust 同义 · validWebviewProxy 与 validate_webview_proxy 同一组约束', () => {
+  // Rust：协议 {http,https,socks5} / 必须有 host / 无 userinfo / path 空或 "/" / 无 query·fragment / 无空白。
+  // 逐条对应上面的实现，任何一侧放宽都会让「界面说能用、宿主拒绝」。
+  const ok = [
+    'http://127.0.0.1:7890', 'https://proxy.corp.example:8443',
+    'socks5://127.0.0.1:1080', 'socks5://proxy.local:1080',
+    '  http://127.0.0.1:7890  ', '', // 空串 = 不用代理，两侧都合法
+  ];
+  for (const p of ok) assert.equal(page.validWebviewProxy(p), true, `必须放行：${JSON.stringify(p)}`);
+  const bad = [
+    'ftp://127.0.0.1:21',        // 协议不在白名单
+    'http://user:pw@127.0.0.1',  // 内嵌凭据（WebView2 不支持）
+    'http://127.0.0.1:7890/path',// 带路径
+    'http://127.0.0.1:7890?a=1', // 带查询
+    'http://127.0.0.1:7890#f',   // 带片段
+    'http://',                   // 缺 host
+    'http//127.0.0.1:7890',      // 不是合法 URL
+    'http://127.0.0.1:7890 x',   // 含空白
+  ];
+  for (const p of bad) assert.equal(page.validWebviewProxy(p), false, `必须拒绝：${JSON.stringify(p)}`);
+  // 「只是 "/" 的路径」两侧都接受（Rust 的 `path.is_empty() || path == "/"`）
+  assert.equal(page.validWebviewProxy('http://127.0.0.1:7890/'), true);
+});
+
+test('Rust 同义 · normalizeNasUrl 与 config::parse_web_url 语义一致（不做协议猜测）', () => {
+  // Rust：`Url::parse(trim)` 成功 **且** scheme ∈ {http,https} **且** host 非空。
+  // 关键：不补 http://（`nas.local:5666` 在 JS 里会被解析成 scheme=nas.local，必须拒）。
+  assert.equal(page.normalizeNasUrl('https://nas.local:5666'), 'https://nas.local:5666/');
+  assert.equal(page.normalizeNasUrl('  http://192.168.1.10:5666  '), 'http://192.168.1.10:5666/');
+  for (const bad of ['nas.local:5666', 'nas.local', 'ftp://nas.local', 'https://', '', 'javascript:alert(1)']) {
+    assert.equal(page.normalizeNasUrl(bad), null, `必须给 null：${bad}`);
+  }
+  // 与白名单同一形状：`originOf` 是 `normalizeNasUrl` 去掉路径/端口规范化后的结果
+  assert.equal(page.originOf(page.normalizeNasUrl('https://NAS.local:5666/a/b')), 'https://nas.local:5666');
+});
+
+// ---------- UI-1 / UI-2 / UI-4 机器验收（三轴清单 §2，2026-12-10 补） ----------
+//
+// 这三条此前只在文档里写了判定标准，没有机器检查——「口径有了、门禁没有」正是
+// 文档承诺最容易腐烂的位置。它们都只读源码/字节，不需要浏览器（本机起不了 GUI）。
+
+test('UI-1：:root 之外不得出现 padding/margin/gap/border-radius 的 px 字面量', () => {
+  // 刻度的意义是「改一处全站一致」。规则里散一个 7px，这个承诺就是假的。
+  // 允许的例外只有两种，都在规范里写明：1px（贴合边框）与 0。
+  // 几何派生值（胶囊圆角 = 高的一半、进度条半高）必须走 :root 的具名常量。
+  const css = read('../ui/settings/settings.css');
+  const rootMatch = css.match(/:root\s*\{[\s\S]*?\n\}/);
+  assert.ok(rootMatch, 'settings.css 必须有 :root 块');
+  const body = css.slice(0, rootMatch.index) + css.slice(rootMatch.index + rootMatch[0].length);
+  const offenders = [];
+  body.split('\n').forEach((line, i) => {
+    for (const prop of ['padding', 'margin', 'gap', 'border-radius']) {
+      // 必须用**双反斜杠**。写成单反斜杠时模板字符串会把 `\b` 变成退格符、`\s` 变成
+      // 字面 `s`，正则再也匹配不到任何声明——测试恒绿（0 覆盖，不是「宽松」）。
+      // 这个 bug 是 2026-12-10 用变异测试发现的：把 var(--s-hair) 换成 7px 时它没红。
+      const m = new RegExp(`\\b${prop}\\s*:\\s*([^;{}]+);`).exec(line);
+      if (!m) continue;
+      for (const raw of m[1].matchAll(/(\d+(?:\.\d+)?)px/g)) {
+        if (Number(raw[1]) !== 1) {
+          offenders.push(`行 ${i + 1}: ${prop}: ${m[1].trim()}`);
+          break;
+        }
+      }
+    }
+  });
+  assert.deepEqual(offenders, [], `这些声明用了刻度外的 px 字面量：\n${offenders.join('\n')}`);
+});
+
+test('UI-1：:root 里的刻度变量必须是 4 的倍数（具名例外除外）', () => {
+  const css = read('../ui/settings/settings.css');
+  const root = css.match(/:root\s*\{[\s\S]*?\n\}/)[0];
+  const offenders = [];
+  for (const m of root.matchAll(/(--[\w-]+)\s*:\s*(\d+)px;/g)) {
+    const [, name, value] = m;
+    // 具名例外三类，各有理由：
+    //   · s-* / r-half / r-switch：几何派生值（贴合缝隙、胶囊半高），规范允许；
+    //   · fs-*：字号不是间距刻度（11/12/13 是视觉层级，与 4 的倍数无关）；
+    //   · r1..r4 / r-pill：圆角刻度自成一套（6/8/12/16 + 药丸 999），既有设计值。
+    if (/^--(s-hair|s-snug|s-tight|s-pill-y|s-pill-x|s-seg-y|s-ctl-x|s-btn-y|r-half|r-switch|fs-|r\d|r-pill$)/.test(name)) continue;
+    if (Number(value) % 4 !== 0) offenders.push(`${name}: ${value}px`);
+  }
+  assert.deepEqual(offenders, [], `刻度量必须是 4 的倍数：${offenders.join(', ')}`);
+});
+
+test('UI-2：每张设置卡片都有可读的标题行（card-head 标题 + 一句说明）', () => {
+  // 三轴清单 UI-2：卡片首行是「标题 + 说明」，否则同一分页里十几行开关连成一串
+  // （通用页曾经 13 行没有分组），用户看不出哪几行是一组。
+  //
+  // 判定只认结构，不认像素——本机虽然有 GUI，但「标题好不好看」不是机器能判的；
+  // 机器能判的是：每张卡片都有标题、标题非空、且说明非空。
+  const html = read('../ui/settings/settings.html');
+  const cards = [...html.matchAll(/<div class="card"[^>]*>/g)];
+  assert.ok(cards.length >= 10, `卡片数异常：${cards.length}`);
+
+  const offenders = [];
+  cards.forEach((card, i) => {
+    // 卡片内第一个子元素必须是 card-head
+    const rest = html.slice(card.index + card[0].length);
+    const nextTag = rest.match(/<div class="([^"]+)"/);
+    if (!nextTag || !nextTag[1].split(/\s+/).includes('card-head')) {
+      offenders.push(`第 ${i + 1} 张卡片首个子元素不是 card-head`);
+      return;
+    }
+    // card-head 内必须有非空标题与说明
+    const headBlock = rest.slice(nextTag.index);
+    const headEnd = headBlock.indexOf('</div>');
+    const headHtml = headBlock.slice(0, headEnd);
+    const title = (headHtml.match(/card-head-title">([^<]*)</) || [])[1];
+    const desc = (headHtml.match(/card-head-desc">([^<]*)</) || [])[1];
+    if (!title || !title.trim()) offenders.push(`第 ${i + 1} 张卡片缺少 card-head-title`);
+    if (!desc || !desc.trim()) offenders.push(`第 ${i + 1} 张卡片缺少 card-head-desc`);
+  });
+  assert.deepEqual(offenders, [], offenders.join('\n'));
+});
+
+test('UI-2：card-head 样式走令牌（没有新增 px / 颜色字面量）', () => {
+  // 新加的样式必须守同一条 UI-1/UI-4 纪律——不然「补 UI-2」会顺手把刻度弄坏。
+  // UI-1 / UI-4 的全量扫描已经覆盖了，这里额外钉住 card-head 的三条关键属性存在，
+  // 防止有人为了「看起来更明显」直接写死颜色。
+  const css = read('../ui/settings/settings.css');
+  const block = css.match(/\.card-head\s*\{[^}]*\}/);
+  assert.ok(block, 'settings.css 必须有 .card-head 规则');
+  assert.ok(/\.card-head-title\s*\{/.test(css), '必须有 .card-head-title 规则');
+  assert.ok(/\.card-head-desc\s*\{/.test(css), '必须有 .card-head-desc 规则');
+});
+
+test('UI-3：禁用控件把原因写成行内可见提示并用 aria-describedby 关联', () => {
+  // 三轴清单 UI-3：禁用态必须说清「为什么」。原先只写 title（鼠标悬停才出现），
+  // 键盘用户与读屏软件都拿不到原因。现在要求：
+  //   · 在控件所在 .row 里渲染 .row-hint（行内可见）；
+  //   · 用 aria-describedby 指过去（读屏能念）；
+  //   · 解除禁用时清干净（不留孤儿节点 / 悬空 id）。
+  const page = read('../ui/settings/settings-page.js');
+  // 切片必须精确到函数体结束——从函数名切到文件末尾会把后面的
+  // `main.querySelector('.row-hint.channel')`（白名单提示，作者手写）也算进来，
+  // 造成「实现是对的、断言却报错」的假失败。
+  const sliceFn = (src, name) => {
+    const i = src.indexOf(`function ${name}`);
+    assert.ok(i >= 0, `找不到 ${name}`);
+    // 从 i 开始做花括号配平，取到配平为止
+    let depth = 0, started = false;
+    for (let j = i; j < src.length; j += 1) {
+      if (src[j] === '{') { depth += 1; started = true; } else if (src[j] === '}') {
+        depth -= 1;
+        if (started && depth === 0) return src.slice(i, j + 1);
+      }
+    }
+    assert.fail(`${name} 花括号不配平`);
+  };
+  const mark = sliceFn(page, 'markConfigDisabled');
+  const unmark = sliceFn(page, 'unmarkConfigDisabled');
+  assert.ok(mark.includes("createElement('p')"), '必须真的创建行内提示节点');
+  assert.ok(mark.includes("'row-hint'"), '行内提示必须复用 .row-hint 样式');
+  // 必须是**设置**（setAttribute），不是只读（getAttribute）——只读不算关联。
+  assert.ok(mark.includes("setAttribute('aria-describedby'"),
+    '必须真的写入 aria-describedby（只有 getAttribute 读它不算）');
+  assert.ok(mark.includes('data-control-reason-for'), '插入的节点必须可识别（便于精确清理）');
+  assert.ok(unmark.includes('remove()'), '解除禁用必须删除行内提示');
+  assert.ok(unmark.includes('aria-describedby'), '解除时必须摘掉 aria-describedby');
+  // 只动自己的节点：不能 querySelector 到作者手写的 .row-hint 去删
+  assert.ok(!/querySelector\(['"]\.row-hint/.test(unmark),
+    '解除时不得按 .row-hint 泛匹配（会误删作者手写的提示）');
+});
+
+test('UI-5：四类缺环控件都有 :focus-visible 焦点环', () => {
+  // 三轴清单 UI-5：所有可交互元素都要有可见焦点环。原先只有 nav-item / switch /
+  // btn / link-btn 四类；input / textarea(.input.code) / segmented / swatch 只有
+  // `.input:focus` 的边框变色（1px 变色在深底上几乎看不见）。
+  const css = read('../ui/settings/settings.css');
+  const ring = css.match(/[^}]*:focus-visible[^{]*\{[^}]*outline:[^}]*\}/g) || [];
+  const joined = ring.join('\n');
+  for (const sel of ['.input:focus-visible', '.input.code:focus-visible',
+                     '.segmented button:focus-visible', '.swatch:focus-visible',
+                     '.swatch-custom:focus-visible']) {
+    assert.ok(joined.includes(sel), `缺少焦点环：${sel}`);
+  }
+  // 焦点环必须「2px + solid + accent」三者齐全。只测 outline 关键字存在不够：
+  // `outline: 1px solid var(--line)` 也含 outline，但那是几乎看不见的淡环。
+  for (const decl of joined.match(/outline:\s*[^;]+;/g) || []) {
+    assert.match(decl, /outline:\s*2px\s+solid\s+var\(--accent\)/,
+      `焦点环必须是 2px solid var(--accent)，实为：${decl.trim()}`);
+  }
+});
+
+test('UI-4：:root 之外不得出现颜色字面量（hex / rgb / hsl）', () => {
+  // 规范：颜色只在 :root 定义，正文对比度才有唯一的调整点。
+  // 这条与 UI-1 是一对——一个是颜色，一个是尺寸。
+  const css = read('../ui/settings/settings.css');
+  const root = css.match(/:root\s*\{[\s\S]*?\n\}/)[0];
+  const body = css.replace(root, '');
+  const offenders = [];
+  body.split('\n').forEach((line, i) => {
+    // 跳过纯注释行（说明文字里可能提到色值）
+    if (/^\s*(\/\*|\*)/.test(line)) return;
+    const m = /#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(/.exec(line);
+    if (m) offenders.push(`行 ${i + 1}: ${m[0]}`);
+  });
+  assert.deepEqual(offenders, [], `:root 之外出现颜色字面量：${offenders.join(', ')}`);
+});
+
+// ---------- 账号管理（2026-12-10 用户要求「登录过的账号要保存好」） ----------
+
+test('账号：地址簿项带 account 字段，且只记名字不存密码', () => {
+  const page = read('../ui/settings/settings-page.js');
+  const html = read('../ui/settings/settings.html');
+  const rust = read('../src-tauri/src/config.rs');
+
+  // Rust 侧：NasProfile 必须有 account 字段（camelCase 序列化）
+  assert.match(rust, /pub struct NasProfile\s*\{[\s\S]*?pub account: String,/,
+    'NasProfile 必须带 account 字段');
+  // 落盘前必须净化（截断 64 + 去控制字符），不能把任意长度的页面文本写进配置
+  assert.match(rust, /\.chars\(\)\s*\.map\(\|c\| if c\.is_control\(\)/,
+    'account 必须去掉控制字符');
+  // 必须**真的**是 64：只查 take( 存在的话，改成 take(9999) 也能过（变异测试确认过）。
+  assert.match(rust, /take\(64\)/, 'account 必须在 sanitize 里截断到 64');
+  assert.ok(!/take\(9999\)|take\(usize::MAX\)|take\(999999\)/.test(rust),
+    'account 不得放宽截断上限');
+  // **绝不能有 password 字段**
+  assert.ok(!/pub (password|passwd|credential|token): String/.test(rust),
+    'NasProfile / Config 不得保存任何密码或凭据字段');
+
+  // 前端：列表里显示「上次登录」，没有时给明确空态
+  assert.ok(page.includes('上次登录：'), '列表必须显示上次登录的账号名');
+  assert.ok(page.includes('还没登录过'), '没有账号时必须给空态而不是留白');
+  // 编辑入口存在
+  assert.ok(page.includes('editProfileAccount'), '必须有编辑账号的入口');
+  assert.ok(page.includes("acctBtn.textContent = '账号'"), '入口文案必须是「账号」');
+  // 说明「只保存名字」——这是安全承诺的一部分，必须在 UI 上可见
+  assert.ok(page.includes('只保存名字，不保存密码'),
+    'UI 必须明说只存账号名，不存密码');
+  // 地址簿卡片要在设置页里（通用分页）
+  assert.ok(html.includes('NAS 地址簿'), '地址簿卡片必须在设置页里');
+});
+
+test('账号：编辑账号不依赖 prompt 也能安全降级', () => {
+  const page = read('../ui/settings/settings-page.js');
+  // 单测环境 / 极简宿主没有 window.prompt —— 必须显式判空并如实提示，
+  // 不能直接调（会抛 ReferenceError，把整个点击流程打断）
+  assert.ok(page.includes("typeof window.prompt === 'function'"),
+    '必须先判断 prompt 是否可用');
+  assert.ok(page.includes('当前环境不支持输入框'),
+    '没有 prompt 时必须给明确提示，不能静默失败');
+});
+
+test('账号：saveNasProfiles 走 set_config，不新增 IPC', () => {
+  const page = read('../ui/settings/settings-page.js');
+  const fn = page.slice(page.indexOf('async function saveNasProfiles'));
+  const body = fn.slice(0, fn.indexOf('\n}'));
+  assert.ok(body.includes('api.setConfig'), '必须走已有的 set_config');
+  assert.ok(body.includes('shell: { nasProfiles: profiles }'),
+    '必须写 shell.nasProfiles（不新增配置段）');
+  assert.ok(body.includes('adoptConfig'),
+    '必须采纳 set_config 的返回值（显示值 = 生效值）');
 });

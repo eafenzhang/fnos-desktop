@@ -17,6 +17,7 @@
     "allow-tab-suspend",
     "allow-open-tab-menu",
     "allow-open-settings-window",
+    "allow-remember-current-origin",
     "allow-set-fullscreen"
   ]
 }

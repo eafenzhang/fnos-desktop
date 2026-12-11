@@ -463,6 +463,55 @@
     el.setAttribute('aria-label', el.title);
   }
 
+  var injectHint = null;
+  /** 待「记住」的 origin（空串 = 没在建议态）。 */
+  var pendingRememberOrigin = '';
+
+  /**
+   * 宿主注入状态推送：`{show, reason, origin, canEnable}` → 显示/隐藏「未注入」徽标。
+   *
+   * 为什么需要它：用户从门户经 FN Connect 进到自己的 NAS、或直接访问内网 IP 时，
+   * 闸门按设计不放行**未配置**的 origin（安全边界，不该自动放宽），于是页面保持原生
+   * 样式——但此前没有任何地方告诉用户「为什么不生效、怎么开」。用户只能看到「美化没生效」。
+   *
+   * 三种 `reason` 决定文案（不是所有未注入都是用户能修的）：
+   *   `unconfigured-origin` → 可以点开设置加白名单（`canEnable = true`）
+   *   `inject-disabled`    → 总开关关着，点了去开开关
+   *   `official-home`      → 官网根域，按设计不注入，不该提示（`show = false`）
+   */
+  function setInjectHint(state) {
+    var el = injectHint || (D && D.getElementById ? D.getElementById('injectHint') : null);
+    if (!el) return;
+    var show = !!(state && state.show);
+    el.hidden = !show;
+    pendingRememberOrigin = '';
+    if (!show) return;
+    var origin = String((state && state.origin) || '');
+    var reason = String((state && state.reason) || 'unconfigured-origin');
+    var suggest = !!(state && state.suggestRemember);
+    var tip;
+    if (reason === 'inject-disabled') {
+      tip = '界面美化总开关已关闭：点击打开设置 → 通用 →「注入界面美化」';
+    } else if (reason === 'official-home') {
+      tip = '飞牛官网门户不注入美化（设计如此）';
+    } else if (suggest && origin) {
+      // 看起来就是用户自己的 NAS：把动作说具体，并给一键入口（点徽标 = 记住）
+      tip = `这看起来是你的 NAS（${origin}），但还没记为桌面地址，所以美化没有注入。`
+          + '点这里记住它（之后启动直达，无需再配）。';
+      pendingRememberOrigin = origin;
+    } else if (origin) {
+      tip = `当前站点 ${origin} 未注入界面美化：点击打开设置 → 通用 →「为当前站点注入」`;
+    } else {
+      tip = '当前站点未注入界面美化：点击打开设置 → 通用 →「为当前站点注入」';
+    }
+    el.title = tip;
+    el.setAttribute('aria-label', tip);
+    // 徽标文字保持极短（32px 高的标题栏，长文案会被裁）
+    el.textContent = reason === 'inject-disabled'
+      ? '未开启'
+      : (suggest ? '记住地址' : '未注入');
+  }
+
   function activeTabState() {
     var tabs = latestTabs && Array.isArray(latestTabs.tabs) ? latestTabs.tabs : [];
     for (var i = 0; i < tabs.length; i++) {
@@ -551,6 +600,7 @@
   window.__FNOS_WIN_MAX_SET__ = setMaxState;
   window.__FNOS_WIN_FULLSCREEN_SET__ = setFullscreenState;
   window.__FNOS_UPDATE_SET__ = setUpdateBadge;
+  window.__FNOS_INJECT_HINT_SET__ = setInjectHint;
   // 原生菜单动作的结果（Rust 侧 eval）；与 invoke 的失败提示共用同一块 UI。
   window.__FNOS_TOAST__ = showToast;
 
@@ -563,6 +613,23 @@
     updateBadge = D.getElementById('updateBadge');
     if (updateBadge) {
       updateBadge.addEventListener('click', function () {
+        invoke('open_settings_window');
+      });
+    }
+    // 「未注入」徽标：建议态下点击 = 记住地址；否则打开设置窗（用户要改的就是设置里的开关/白名单）
+    injectHint = D.getElementById('injectHint');
+    if (injectHint) {
+      injectHint.addEventListener('click', function () {
+        if (pendingRememberOrigin) {
+          // 一键记住：命令**不接收参数**，宿主自己读主窗口当前 URL 并再验一次
+          // 私网/域名族——安全边界不放宽（详见 Rust 侧 remember_current_origin）。
+          invoke('remember_current_origin').then(function () {
+            showToast('已记住桌面地址，正在重新加载…', 'ok');
+          }).catch(function (err) {
+            showToast(friendlyError(err), 'error');
+          });
+          return;
+        }
         invoke('open_settings_window');
       });
     }
@@ -588,7 +655,7 @@
       if (ev.target.dataset && ev.target.dataset.action) return;
       // 双击品牌名/标签/「+」/窗口按钮都应该是它们自己的动作，不能顺带最大化窗口。
       if (ev.target.closest
-        && ev.target.closest('.home, .tabs, .new-tab, .controls, .update-badge, .tab-toast')) return;
+        && ev.target.closest('.home, .tabs, .new-tab, .controls, .update-badge, .inject-hint, .tab-toast')) return;
       invoke('plugin:window|toggle_maximize');
     });
   }

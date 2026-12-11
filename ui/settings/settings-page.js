@@ -10,6 +10,34 @@
 // 纪律：显示的值 = 生效的值（一律采纳 `set_config` 的返回）；页面可控文本只用 textContent，
 // 绝不 innerHTML。
 import * as api from './bridge.js';
+// 纯函数层（Rust 规则的 JS 镜像：origin 形状 / 代理预检 / URL 归一化 / 白名单大小写）。
+// 这里**具名 import** 而不是只 `export *`：重导出不进本模块的作用域，而下面的 DOM/IPC
+// 代码要直接调它们（`export *` 只负责让 `page.xxx` 这个公开面保持不变）。
+import {
+  CERT_HINT_TEXT,
+  formatBytes,
+  formatSpeed,
+  isPrivateHost,
+  matchesSetting,
+  nasProfileKey,
+  nasProfileNameFromUrl,
+  needsSelfSignedHint,
+  normalizeNasUrl,
+  originOf,
+  originsInclude,
+  patchFor,
+  progressPercent,
+  progressSpeed,
+  progressText,
+  readPath,
+  shouldShowWelcome,
+  stripDataUrl,
+  toggleOrigin,
+  updateButtons,
+  updateHeadline,
+  updatePollingActive,
+  validWebviewProxy,
+} from './settings-pure.js';
 import {
   PREFECT_ICONS,
   applyIconSelection,
@@ -95,6 +123,7 @@ export const KEY_CHANNELS = {
   'shell.closeToTray': 'now',
   'shell.dockAutoHide': 'now',
   'shell.keepAliveMinutes': 'now',
+  'shell.autoSuspendMinutes': 'next-launch',
   'shell.updateMirrorPrefix': 'now',
   'shell.updateProxy': 'now',
   'shell.ignoreCertificateErrors': 'restart',
@@ -166,104 +195,9 @@ export const state = {
   originsDraft: null,
 };
 
-// ---------- 纯函数（可单测，不碰 DOM） ----------
+// ---------- 纯函数（已抽出到 settings-pure.js，这里重导出保持公开面） ----------
 
-/** 按 `a.b` 取配置值（取不到给 `undefined`）。 */
-export function readPath(obj, path) {
-  const parts = String(path || '').split('.');
-  let cur = obj;
-  for (const p of parts) {
-    if (cur == null || typeof cur !== 'object') return undefined;
-    cur = cur[p];
-  }
-  return cur;
-}
-
-/** `a.b` + 值 → `set_config` 的 patch（只带这一条，绝不整段覆盖）。 */
-export function patchFor(path, value) {
-  const parts = String(path || '').split('.');
-  if (parts.length !== 2 || !parts[0] || !parts[1]) {
-    throw new Error(`配置路径必须是「段.键」：${path}`);
-  }
-  return { [parts[0]]: { [parts[1]]: value } };
-}
-
-/** 字节数 → 人类可读（1.0 MB / 512 KB）。 */
-export function formatBytes(bytes) {
-  const n = Number(bytes);
-  if (!Number.isFinite(n) || n < 0) return '—';
-  if (n < 1024) return `${Math.round(n)} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-/** 速度（字节/秒）→ 可读文本；未知/为 0 时给空串（不显示「0 B/s」这种噪声）。 */
-export function formatSpeed(bytesPerSec) {
-  const n = Number(bytesPerSec);
-  if (!Number.isFinite(n) || n <= 0) return '';
-  return `${formatBytes(n)}/s`;
-}
-
-/**
- * 进度百分比：0–100 的整数；总大小未知时返回 `null`（调用方显示「已下载 X」而不是假进度）。
- * 已下载达到总大小时封顶 100（服务端多报几个字节也不显示 101%）。
- */
-export function progressPercent(status) {
-  const total = Number(status && status.total);
-  const done = Number(status && status.downloaded);
-  if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(done) || done < 0) return null;
-  return Math.max(0, Math.min(100, Math.floor((done / total) * 100)));
-}
-
-/** 「更新」分页主文案（阶段 → 一句话）。 */
-export function updateHeadline(status) {
-  const s = status && typeof status === 'object' ? status : {};
-  const latest = typeof s.latest === 'string' ? s.latest : '';
-  switch (s.phase) {
-    case 'checking': return '正在检查更新…';
-    case 'downloading': return latest ? `正在下载 ${latest}…` : '正在下载更新…';
-    case 'ready': return typeof s.message === 'string' && s.message ? s.message : '新版本已下载。';
-    case 'installing': return '正在安装并重启…';
-    case 'error': return typeof s.message === 'string' && s.message ? s.message : '更新失败。';
-    case 'upToDate': return typeof s.message === 'string' && s.message ? s.message : '已是最新版本。';
-    default: return '从 GitHub Releases 检查新版本；有新版本会自动下载。';
-  }
-}
-
-/** 按钮状态：检查按钮在跑的时候置灰；「安装并重启」只在就绪时出现。 */
-export function updateButtons(status) {
-  const phase = status && status.phase;
-  return {
-    checkDisabled: phase === 'checking' || phase === 'downloading' || phase === 'installing',
-    installVisible: phase === 'ready',
-  };
-}
-
-/**
- * 是否还需要继续 350ms 轮询更新状态。
- *
- * 只有进行中的三个阶段需要实时进度；`idle` / `upToDate` / `ready` / `error` 都是终态，
- * 停留在这个分页上没必要每秒调 3 次 IPC（旧实现会一直轮询到切走分页）。
- */
-export function updatePollingActive(status) {
-  const phase = status && status.phase;
-  return phase === 'checking' || phase === 'downloading' || phase === 'installing';
-}
-
-/** 进度条下方左侧文本（百分比；总量未知时退回「已下载」）。 */
-export function progressText(status) {
-  const pct = progressPercent(status);
-  const done = Number(status && status.downloaded) || 0;
-  const total = Number(status && status.total);
-  if (pct === null) return `已下载 ${formatBytes(done)}`;
-  return `${pct}% · ${formatBytes(done)} / ${formatBytes(total)}`;
-}
-
-/** 进度条下方右侧文本（速度；未知时给空串）。 */
-export function progressSpeed(status) {
-  return formatSpeed(status && status.bytesPerSec);
-}
+export * from './settings-pure.js';
 
 // ---------- DOM ----------
 
@@ -332,20 +266,69 @@ export function siteToggleState(config, siteOrigin, configError) {
   return { disabled: false, reason: '' };
 }
 
-/** 打上禁用语义：`aria-disabled` + 悬停可读的原因（不覆盖作者自己写的 title）。 */
+/** 打上禁用语义：`aria-disabled` + 行内可见原因 + `aria-describedby` 指过去。
+ *
+ * UI-3：原先只写 `title`（鼠标悬停才出现），键盘用户与读屏软件都拿不到原因。
+ * 现在把原因渲染成控件所在 `.row` 里的一个 `.row-hint`（复用既有样式），
+ * 并用 `aria-describedby` 关联——读屏会在控件上朗读，键盘 Tab 到也能看见。
+ *
+ * 两条纪律：
+ * - **只动我们自己插的节点**：用 `data-control-reason-for` 标记，解除时精确删除，
+ *   不碰作者手写的 `.row-hint`（例如证书提示、白名单警告）。
+ * - 没有 `.row` 祖先时退回 `title`，不静默丢失信息。
+ */
 function markConfigDisabled(el, reason = CONFIG_DISABLED_REASON) {
   el.setAttribute('aria-disabled', 'true');
   const own = el.dataset ? el.dataset.controlReason : '';
   if (!el.title || el.title === own) el.title = reason;
   if (el.dataset) el.dataset.controlReason = reason;
+
+  const row = el.closest ? el.closest('.row') : null;
+  const main = row ? row.querySelector('.row-main') : null;
+  if (!main) return; // 没有行结构（或测试假 DOM 没实现 closest）：title 兜底
+
+  let hint = main.querySelector('[data-control-reason-for]');
+  if (!hint) {
+    hint = el.ownerDocument.createElement('p');
+    hint.className = 'row-hint';
+    hint.setAttribute('data-control-reason-for', '');
+    hint.setAttribute('role', 'note');
+    main.appendChild(hint);
+  }
+  hint.textContent = reason;
+
+  // 让读屏能关联：id 必须唯一，用控件已有的 id 或按 data-patch 生成。
+  if (!hint.id) {
+    const base = el.id || String(el.getAttribute('data-patch') || 'ctrl')
+      .replace(/[^\w-]/g, '-');
+    hint.id = `reason-${base}`;
+  }
+  const ids = String(el.getAttribute('aria-describedby') || '')
+    .split(/\s+/).filter(Boolean);
+  if (!ids.includes(hint.id)) {
+    ids.push(hint.id);
+    el.setAttribute('aria-describedby', ids.join(' '));
+  }
 }
 
-/** 解除禁用语义（只清理我们自己写过的 aria 与 title）。 */
+/** 解除禁用语义（只清理我们自己写过的 aria / title / 行内提示）。 */
 function unmarkConfigDisabled(el) {
   el.removeAttribute('aria-disabled');
   const own = el.dataset ? el.dataset.controlReason : '';
   if (own && el.title === own) el.removeAttribute('title');
   if (el.dataset) delete el.dataset.controlReason;
+
+  const row = el.closest ? el.closest('.row') : null;
+  const main = row ? row.querySelector('.row-main') : null;
+  const hint = main ? main.querySelector('[data-control-reason-for]') : null;
+  if (hint) {
+    const ids = String(el.getAttribute('aria-describedby') || '')
+      .split(/\s+/).filter(Boolean)
+      .filter((id) => id !== hint.id);
+    if (ids.length) el.setAttribute('aria-describedby', ids.join(' '));
+    else el.removeAttribute('aria-describedby');
+    hint.remove();
+  }
 }
 
 /**
@@ -812,136 +795,6 @@ async function refreshSiteState() {
   renderOriginsList();
 }
 
-/** 白名单里是否已有这个 origin（大小写不敏感；Rust 落在配置里的是小写）。 */
-export function originsInclude(origins, origin) {
-  const o = String(origin || '').toLowerCase();
-  if (!o) return false;
-  return Array.isArray(origins) && origins.some((x) => String(x).toLowerCase() === o);
-}
-
-/** 切换后的新白名单（去掉大小写重复项；空 origin 原样返回）。 */
-export function toggleOrigin(origins, origin, on) {
-  const list = Array.isArray(origins) ? origins.filter((x) => typeof x === 'string' && x) : [];
-  const o = String(origin || '').toLowerCase();
-  if (!o) return list;
-  const without = list.filter((x) => x.toLowerCase() !== o);
-  return on ? [...without, o] : without;
-}
-
-/**
- * 首次引导是否展示：全新安装（`meta.firstRun`）且本地存储还没记过 `onboardingDone`。
- * 纯函数，供单测与启动路径共用。
- */
-export function shouldShowWelcome(meta, localStore) {
-  const done = localStore && typeof localStore === 'object'
-    ? String(localStore.onboardingDone || '')
-    : '';
-  return !!(meta && meta.firstRun) && done !== 'true';
-}
-
-/** 设置搜索：空白查询匹配一切；否则大小写不敏感子串。 */
-export function matchesSetting(text, query) {
-  const q = String(query == null ? '' : query).trim().toLowerCase();
-  if (!q) return true;
-  return String(text == null ? '' : text).toLowerCase().includes(q);
-}
-
-/** 地址簿比较键：规范化 URL（解析失败退回 trim 原文）。 */
-export function nasProfileKey(raw) {
-  return normalizeNasUrl(raw) || String(raw == null ? '' : raw).trim();
-}
-
-/** NAS 地址簿的默认名称：URL 的 host（解析失败给空串）。 */
-export function nasProfileNameFromUrl(raw) {
-  try {
-    return new URL(String(raw || '').trim()).hostname || '';
-  } catch (e) {
-    return '';
-  }
-}
-
-/** 页面代理的客户端预检（与 Rust `validate_webview_proxy` 同一约束；空串合法）。 */
-export function validWebviewProxy(raw) {
-  const p = String(raw == null ? '' : raw).trim();
-  if (!p) return true;
-  if (/\s/.test(p)) return false;
-  try {
-    const u = new URL(p);
-    if (!['http:', 'https:', 'socks5:'].includes(u.protocol)) return false;
-    if (!u.hostname) return false;
-    if (u.username || u.password) return false;
-    if (u.pathname !== '/' && u.pathname !== '') return false;
-    if (u.search || u.hash) return false;
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
-
-/**
- * 首次引导里的 NAS 地址：只接受绝对 http(s) 且带主机名；返回规范化后的 URL（失败 `null`）。
- * 与 Rust 的 `config::parse_web_url` 同一语义（不做「补 http://」之类的猜测）。
- */
-export function normalizeNasUrl(raw) {
-  try {
-    const u = new URL(String(raw || '').trim());
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    if (!u.hostname) return null;
-    return u.toString();
-  } catch (e) {
-    return null;
-  }
-}
-
-/**
- * 私网 / 本机 host 判定：自签证书几乎只出现在这些地址上。
- * 覆盖 192.168.x.x、10.x.x.x、172.16–31.x.x、127.x.x.x、`*.local` 与无点主机名（如 nas / localhost）。
- * 纯函数，只吃 host（不含端口）；大小写不敏感，末尾的点按 FQDN 写法忽略。
- * 非法的 IPv4 形状（如 999.1.1.1）按域名处理，不误判成私网。
- */
-export function isPrivateHost(rawHost) {
-  const h = String(rawHost == null ? '' : rawHost).trim().toLowerCase().replace(/\.$/, '');
-  if (!h) return false;
-  if (h.endsWith('.local')) return true;
-  // 无点主机名：局域网机器名、localhost，以及 `[::1]` 这类 IPv6 字面量
-  if (!h.includes('.')) return true;
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (!m) return false;
-  const octets = m.slice(1).map(Number);
-  if (octets.some((n) => n > 255)) return false;
-  const [a, b] = octets;
-  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
-}
-
-/** 自签证书引导的行内提示文案（提示与单测共用这一份）。 */
-export const CERT_HINT_TEXT = '自签证书需要开启此项，开启后需重启程序生效';
-
-/**
- * 保存的地址是否该给「自签证书」引导：私网 / 本机 host，或端口 5666（fnOS 默认的 HTTPS 端口）。
- * 只看地址，不看配置——是否真的证书校验失败，用户点「测试连接」即可确认。
- */
-export function needsSelfSignedHint(rawUrl) {
-  let u;
-  try {
-    u = new URL(String(rawUrl == null ? '' : rawUrl).trim());
-  } catch (e) {
-    return false;
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-  return isPrivateHost(u.hostname) || u.port === '5666';
-}
-
-/** `https://x/` → `https://x`（解析失败给空串；与 Rust `Url::origin()` 同一形状）。 */
-export function originOf(raw) {
-  try {
-    const u = new URL(String(raw || '').trim());
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-    return u.origin;
-  } catch (e) {
-    return '';
-  }
-}
-
 /**
  * 「桌面地址 / 官网入口」自带的放行：这两个 origin 不需要白名单（闸门本来就会放行，
  * `normalize` 还会把 nasUrl 的 origin 自动并进白名单）。对它们来说开关是**恒真且不可关**的，
@@ -1278,6 +1131,14 @@ export function renderNasProfiles() {
     url.title = profile.url;
     main.appendChild(name);
     main.appendChild(url);
+    // 上次登录的账号（只显示名字，不存密码）。没有就提示一下——不是错误，
+    // 只是说明这台 NAS 还没在这个壳里登录过。
+    const acct = doc.createElement('div');
+    acct.className = 'nas-profile-account';
+    acct.textContent = profile.account
+      ? `上次登录：${profile.account}`
+      : '还没登录过';
+    main.appendChild(acct);
     row.appendChild(main);
 
     const controls = doc.createElement('div');
@@ -1288,6 +1149,25 @@ export function renderNasProfiles() {
     switchBtn.textContent = isActive ? '当前' : '切换';
     switchBtn.disabled = isActive;
     switchBtn.addEventListener('click', () => { switchNasProfile(index); });
+    // 编辑账号（只记名字；密码永远由 WebView2 自己管理）
+    const acctBtn = doc.createElement('button');
+    acctBtn.className = 'btn';
+    acctBtn.type = 'button';
+    acctBtn.textContent = '账号';
+    acctBtn.title = '记下这台 NAS 上次用的账号名（不保存密码）';
+    acctBtn.addEventListener('click', () => { editProfileAccount(index); });
+    controls.appendChild(acctBtn);
+    // 独立登录（多账号隔离）：给这条地址一个专属 WebView2 数据目录，
+    // 于是同一 host 的不同账号各有一套 cookie，切换地址簿 = 切换账号。
+    const isoBtn = doc.createElement('button');
+    isoBtn.className = 'btn';
+    isoBtn.type = 'button';
+    isoBtn.textContent = profile.profileDir ? '独立登录 ✓' : '独立登录';
+    isoBtn.title = profile.profileDir
+      ? `已启用（目录 profiles/${profile.profileDir}）。再点一次关闭。`
+      : '为这个地址单独保存一份登录态（同 host 多账号时用）';
+    isoBtn.addEventListener('click', () => { toggleProfileIsolation(index); });
+    controls.appendChild(isoBtn);
     const del = doc.createElement('button');
     del.className = 'btn danger';
     del.type = 'button';
@@ -1320,6 +1200,70 @@ async function removeNasProfile(index) {
   await saveNasProfiles(profiles);
 }
 
+/**
+ * 编辑某个地址的「上次登录账号」（只记名字）。
+ *
+ * 为什么用 window.prompt 而不是自建对话框：设置页刻意保持零依赖、无弹层框架；
+ * 一个纯文本的单字段编辑不值得引入一套模态框（还要处理焦点陷阱/Esc/遮罩）。
+ * 输入会经 config.rs 的 sanitize（去控制字符、截断 64 字符），落盘前不再额外处理。
+ */
+/**
+ * 切换某条地址的「独立登录」（多账号隔离）。
+ *
+ * 开启时自动生成目录名（host + 序号），用户不用自己起名——这个名字会拼进文件系统路径，
+ * 让用户填等于把路径校验责任交给他。关闭时清空，回到共享默认目录。
+ * 两种改动都需要重建主窗口才生效（dataDirectory 只能在建 Webview 时指定）。
+ */
+async function toggleProfileIsolation(index) {
+  const profiles = currentNasProfiles();
+  const profile = profiles[index];
+  if (!profile) return;
+  let next;
+  if (profile.profileDir) {
+    next = '';
+  } else {
+    // 目录名只允许 [A-Za-z0-9_-]（与 config.rs 的过滤一致），用 host + 序号保证唯一。
+    const host = String(nasProfileNameFromUrl(profile.url) || 'nas')
+      .replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || 'nas';
+    let n = 1;
+    const used = new Set(profiles.map((p) => p.profileDir).filter(Boolean));
+    let name = `${host}-${n}`;
+    while (used.has(name)) {
+      n += 1;
+      name = `${host}-${n}`;
+    }
+    next = name;
+  }
+  profiles[index] = { ...profile, profileDir: next };
+  await saveNasProfiles(profiles);
+  notice(next
+    ? '已启用独立登录：重启后这个地址会使用单独的数据目录（各账号 cookie 互不覆盖）'
+    : '已关闭独立登录：重启后回到共享数据目录');
+}
+
+async function editProfileAccount(index) {
+  const profiles = currentNasProfiles();
+  const profile = profiles[index];
+  if (!profile) return;
+  // 没有 prompt（单测环境 / 极简宿主）就直接放弃，不猜用户想填什么
+  const ask = typeof window !== 'undefined' && typeof window.prompt === 'function'
+    ? window.prompt
+    : null;
+  if (!ask) {
+    notice('当前环境不支持输入框，无法编辑账号名', true);
+    return;
+  }
+  const next = ask(
+    `这台 NAS（${profile.name || profile.url}）上次用的账号名：
+只保存名字，不保存密码。`,
+    profile.account || ''
+  );
+  if (next === null) return; // 取消
+  profiles[index] = { ...profile, account: String(next).trim().slice(0, 64) };
+  await saveNasProfiles(profiles);
+  notice(profiles[index].account ? '已记下账号名' : '已清空账号名');
+}
+
 async function addNasProfile() {
   const doc = dom();
   if (!doc) return;
@@ -1338,7 +1282,7 @@ async function addNasProfile() {
   }
   const name = String((nameInput && nameInput.value) || '').trim().slice(0, 32)
     || nasProfileNameFromUrl(url);
-  profiles.push({ name, url });
+  profiles.push({ name, url, account: '' });
   await saveNasProfiles(profiles);
   if (nameInput) nameInput.value = '';
   if (urlInput) urlInput.value = '';
@@ -1356,7 +1300,13 @@ async function saveCurrentNasProfile() {
     notice('当前地址已经在地址簿里了');
     return;
   }
-  profiles.push({ name: nasProfileNameFromUrl(url), url });
+  // 同一 host 之前记过账号的，把账号名带过来（换地址但同一台 NAS 时很有用）
+  const prev = profiles.find((p) => nasProfileKey(p.url) === nasProfileKey(url));
+  profiles.push({
+    name: nasProfileNameFromUrl(url),
+    url,
+    account: (prev && prev.account) || '',
+  });
   await saveNasProfiles(profiles);
   notice('已保存当前 NAS 地址');
 }
@@ -1601,14 +1551,6 @@ export async function loadIconItems(deps = {}) {
 }
 
 // ---------- 高级：登录壁纸 ----------
-
-/** data URL → 纯 base64（`import_wallpaper` 只收 base64）。 */
-export function stripDataUrl(dataUrl) {
-  const s = String(dataUrl || '');
-  const comma = s.indexOf(',');
-  if (comma < 0 || !s.slice(0, comma).includes(';base64')) return null;
-  return s.slice(comma + 1);
-}
 
 async function importWallpaperFile(file) {
   if (!file) return;

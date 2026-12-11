@@ -73,6 +73,30 @@ fn main() {
                 std::process::id(),
                 if start_minimized { "登录自启/最小化" } else { "正常启动" }
             );
+            // ── 诊断入口：`--tray-only` 只装托盘、不建 WebView2，然后立即自检并退出。
+            //
+            // 为什么需要它（2026-12-10）：排查「托盘图标不出现」时，WebView2 常常先失败
+            // （`0x80070005`），于是托盘的结论被前面的错误挡住——无法判定「托盘到底能不能用」。
+            // 这个开关把托盘单独拎出来测，结果写 app.log，退出码 0=托盘可用 / 4=不可用。
+            // 它不改变任何正常启动路径的行为（只有显式传参才走）。
+            if std::env::args().any(|a| a == "--tray-only") {
+                let code = match tray::install(app.handle()) {
+                    Ok(()) => {
+                        let ok = commands::tray_available(app.handle());
+                        logfile::flog!(
+                            "[fnos] --tray-only：完整性={}，托盘{}",
+                            tray::integrity_label_for_log(),
+                            if ok { "可用" } else { "不可用" }
+                        );
+                        if ok { 0 } else { 4 }
+                    }
+                    Err(e) => {
+                        logfile::flog!("[fnos] --tray-only：托盘创建失败 {e}");
+                        4
+                    }
+                };
+                std::process::exit(code);
+            }
             // 上次全屏中被强杀时任务栏可能仍被藏着：按 marker 恢复，避免没有任务栏。
             commands::restore_taskbar_on_startup();
             // 上次下载更新被中断留下的 `.part` 临时文件：启动时清掉（避免无界增长）。
@@ -112,7 +136,19 @@ fn main() {
                 std::process::exit(failure.exit_code);
             }
 
-            tray::install(app.handle())?;
+            // 托盘：唯一常驻入口（关窗后靠它回来）。失败必须**写日志**再继续——
+            // 此前是裸 `?`，release 下失败只会表现为「托盘没了、程序还在跑」，日志里
+            // 一个字都没有，用户只能看到「没有托盘图标」却拿不到任何线索。
+            match tray::install(app.handle()) {
+                Ok(()) => logfile::flog!("[fnos] 托盘图标已创建"),
+                Err(e) => logfile::flog!(
+                    "[fnos] 托盘创建失败：{e}（关窗后将无法从托盘恢复，请勿开启「关闭到托盘」）"
+                ),
+            }
+            // 后台标签自动休眠（配置 > 0 才起线程；0 = 关时进程里没有常驻计时器）。
+            if cfg.shell.auto_suspend_minutes > 0 {
+                commands::spawn_auto_suspend_worker(app.handle().clone());
+            }
             // 全局快捷键（启动级设置；注册失败只落日志）。
             if cfg.shell.global_hotkey_enabled {
                 hotkey::install(app.handle().clone());
@@ -246,6 +282,7 @@ fn main() {
             commands::open_tab_menu,
             // 标签栏「有新版本」徽标 → 打开设置窗（只授 titlebar）。
             commands::open_settings_window,
+            commands::remember_current_origin,
             // 全屏按钮（titlebar）与 Esc 退出全屏共用；只授 titlebar。
             commands::set_fullscreen,
             // 设置 → 高级：打开运行日志（路径由宿主解析，不接收任何参数）。

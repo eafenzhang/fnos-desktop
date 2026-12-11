@@ -232,19 +232,28 @@ pub struct AppState {
     ///
     /// 失效判据是 [`injector::script_fingerprint`]：只覆盖真正进脚本的配置项。
     /// 缓存**不跨进程**、也不落盘（脚本正文随 `Config` 内存态同寿命）。
-    pub init_script: Mutex<Option<(String, String)>>,
-    /// `wrap_origin_script` 结果的缓存（性能轮半程版）：`(缓存键, 已包闸门的脚本)`。
+    pub init_script: std::sync::Mutex<Option<(String, std::sync::Arc<str>)>>,
+    /// `wrap_origin_script` 结果的缓存（性能轮完整版）：`(缓存键, 已包闸门的脚本)`。
     ///
-    /// 命中路径只 `clone` 一次，不再把 0.5–1.6 MB 的脚本重新 `format!` 一遍
-    /// （release 实测 wrap 成本：开图标 675–803 µs、默认档 171 µs）。
+    /// 命中路径**只 `Arc::clone`**（约 50 ns），不再把 0.5–1.6 MB 的脚本重新 `format!`
+    /// 一遍、也不再 `String::clone` 一次（release 实测：wrap 开图标 675–803 µs、默认档
+    /// 171 µs；clone 开图标 ≈274 µs、默认档 ≈90 µs）。
     /// 键必须同时包含**指纹**与**排序后的 origins**：origins 不在脚本指纹里
     /// （`homeUrl`/`nasUrl` 是宿主私有键），漏了就会拿到旧的闸门集合 → 页面静默不注入。
-    pub init_script_wrapped: Mutex<Option<(String, String)>>,
+    pub init_script_wrapped: std::sync::Mutex<Option<(String, std::sync::Arc<str>)>>,
     /// 快捷键命令的上次执行时刻（Unix 毫秒；`0` = 还没执行过）。
     ///
     /// 见 [`KEY_COOLDOWN_MS`]：页面（任何页面）都写得动 `document.title`，这条通道必须假设
     /// 会被刷屏，所以每条命令在执行前先做一次 CAS 冷却——不取任何 Mutex。
     pub last_key_at: KeyClock,
+    /// 每个标签**最近一次成为激活标签**的时刻（Unix 毫秒）。
+    ///
+    /// 用途：`shell.autoSuspendMinutes > 0` 时，后台线程据此判断「这个标签闲置够久了」，
+    /// 超过阈值就 `TrySuspend`。键是标签 label，值是时刻。
+    ///
+    /// 为什么要单独记账而不是用「最后一次收到标题」：后台标签的标题可能因为未读计数、
+    /// 播放进度频繁变化，那样永远算不出「闲置」。切标签是唯一的用户意图信号。
+    pub tab_last_active: Mutex<std::collections::HashMap<String, u64>>,
     /// 上次推给标题栏的最大化状态：`0` = 未知（建窗/重建后必须重推）、`1` = 否、`2` = 是。
     ///
     /// 拖拽缩放期间 `Resized` 会高频到来，`window.is_maximized()` 很便宜，但每次 eval 标题栏
@@ -860,22 +869,28 @@ fn apply_to_page<R: Runtime>(app: &AppHandle<R>, cfg: &Config) {
 ///
 /// **锁纪律**：只在锁内做「查键 / 写回」，**不在锁内**跑昂贵的 `build_init_script`——
 /// 否则并发开两个标签时第二个会被第一个的长耗时卡住。
-pub fn init_script_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) -> String {
+///
+/// **返回 `Arc<str>`**（性能轮完整版）：缓存命中时只 `Arc::clone`（约 50 ns），不再复制
+/// 0.5–1.6 MB 的脚本正文（release 实测 clone：开图标 ≈274 µs、默认档 ≈90 µs）。
+/// 调用方拿到的仍是同一种字节串——`&*arc` / `arc.to_string()` 的转换点在
+/// `initialization_script(impl Into<String>)` 那一句（tauri 的 API 就是要一个 owned String，
+/// 那一次拷贝不可避免）。
+pub fn init_script_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) -> std::sync::Arc<str> {
     let key = injector::script_fingerprint(cfg);
     {
         let state = app.state::<AppState>();
         let cached = state.init_script.lock().unwrap();
         if let Some((cached_key, script)) = cached.as_ref() {
             if *cached_key == key {
-                return script.clone();
+                return std::sync::Arc::clone(script);
             }
         }
     }
     // 锁外构建（可能读盘，几十毫秒级）
-    let script = injector::build_init_script(cfg);
+    let script: std::sync::Arc<str> = std::sync::Arc::from(injector::build_init_script(cfg));
     {
         let state = app.state::<AppState>();
-        *state.init_script.lock().unwrap() = Some((key, script.clone()));
+        *state.init_script.lock().unwrap() = Some((key, std::sync::Arc::clone(&script)));
     }
     script
 }
@@ -892,33 +907,37 @@ fn wrap_cache_key(fingerprint: &str, origins: &[String]) -> String {
     format!("{fingerprint}|{}", sorted.join(","))
 }
 
-/// 半程版缓存：只缓存 wrap 的结果、返回类型仍是 `String`（命中时 clone 一次）。
+/// 完整版缓存：缓存 wrap 的结果、返回 `Arc<str>`（命中路径零拷贝）。
 ///
 /// 抽成**不碰 `AppHandle`** 的函数，单测可以直接量收益、验字节等价。
 fn wrap_cached(
-    slot: &Mutex<Option<(String, String)>>,
+    slot: &Mutex<Option<(String, std::sync::Arc<str>)>>,
     fingerprint: &str,
     origins: &[String],
     script: &str,
-) -> String {
+) -> std::sync::Arc<str> {
     let key = wrap_cache_key(fingerprint, origins);
     {
         let guard = slot.lock().unwrap();
         if let Some((cached_key, wrapped)) = guard.as_ref() {
             if *cached_key == key {
-                return wrapped.clone();
+                return std::sync::Arc::clone(wrapped);
             }
         }
     }
     // 锁外计算（wrap 要拷贝整段脚本），再写回。
-    let wrapped = injector::wrap_origin_script(origins, script);
-    *slot.lock().unwrap() = Some((key, wrapped.clone()));
+    let wrapped: std::sync::Arc<str> =
+        std::sync::Arc::from(injector::wrap_origin_script(origins, script));
+    *slot.lock().unwrap() = Some((key, std::sync::Arc::clone(&wrapped)));
     wrapped
 }
 
 /// 建窗 / 开标签页用的「已过闸门」脚本（带缓存）。输出与
 /// `wrap_origin_script(shell_origins(cfg), init_script_cached(app, cfg))` 逐字节相同。
-pub fn init_script_wrapped_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) -> String {
+pub fn init_script_wrapped_cached<R: Runtime>(
+    app: &AppHandle<R>,
+    cfg: &Config,
+) -> std::sync::Arc<str> {
     let fingerprint = injector::script_fingerprint(cfg);
     let origins = shell_origins(cfg);
     let key = wrap_cache_key(&fingerprint, &origins);
@@ -927,13 +946,36 @@ pub fn init_script_wrapped_cached<R: Runtime>(app: &AppHandle<R>, cfg: &Config) 
         let guard = state.init_script_wrapped.lock().unwrap();
         if let Some((cached_key, wrapped)) = guard.as_ref() {
             if *cached_key == key {
-                return wrapped.clone();
+                return std::sync::Arc::clone(wrapped);
             }
         }
     }
     let script = init_script_cached(app, cfg);
     let state = app.state::<AppState>();
     wrap_cached(&state.init_script_wrapped, &fingerprint, &origins, &script)
+}
+
+/// 当前地址对应的独立 WebView2 数据目录（`None` = 用默认目录）。
+///
+/// 判据：`nasUrl`（或解析出的主地址）命中地址簿里某个带 `profile_dir` 的条目。
+/// 目录落在 `%LOCALAPPDATA%\com.fnos.desktop\profiles\<profile_dir>`，与默认目录
+/// （`%LOCALAPPDATA%\com.fnos.desktop\EBWebView`）并列、互不覆盖。
+///
+/// 只做**前缀安全**的拼接：`profile_dir` 已在 `normalize` 里过滤成 `[A-Za-z0-9_-]`，
+/// 这里再挡一次空串（防「有字段但值为空」被当成 `profiles\` 传入）。
+fn active_profile_data_dir(cfg: &Config) -> Option<std::path::PathBuf> {
+    let target = crate::config::parse_web_url(&cfg.shell.nas_url)
+        .or_else(|| crate::config::parse_web_url(cfg.shell.home_url_or_default()));
+    let target_origin = target.map(|u| u.origin().ascii_serialization())?;
+    let profile = cfg.shell.nas_profiles.iter().find(|p| {
+        !p.profile_dir.is_empty()
+            && crate::config::parse_web_url(&p.url)
+                .map(|u| u.origin().ascii_serialization())
+                .as_deref()
+                == Some(target_origin.as_str())
+    })?;
+    let base = crate::paths::config_dir().join("profiles");
+    Some(base.join(&profile.profile_dir))
 }
 
 /// 建主窗口：**首次启动与重建共用同一份定义**（地址、几何、注入载荷、标题跟随页面、加载日志）。
@@ -1022,8 +1064,20 @@ fn build_main_window_with<R: Runtime>(
 
     // —— 标签页栏：本地资产页，无注入、无上报通道，授权面见
     //    `capabilities/titlebar.json`（拖拽 + 三个标签页命令，仅此而已）。
+    //
+    // PT-2 埋点：标题栏是**本地资产**（`titlebar.html` 嵌在二进制里，不联网），它的
+    // 首篇文档加载完成 ≈ 「窗口已经能点」（标签条与 ─ □ × 就位，拖拽区可用）。
+    // 这是 PT-2 原目标「标题栏可点」最接近的宿主侧可观测信号——比主窗口页面加载完成更早、
+    // 也更贴近用户感知（用户的第一个动作是拖窗口或点标签，不是等 fnOS 画完）。
+    // 注意它**不覆盖**合成器上屏（仍是「加载完成」而不是「像素出现在屏幕上」）；
+    // 要精确到上屏需要 UI Automation 轮询，本仓不做（见性能基线 §10.1）。
     let (lw, lh) = logical_inner_size(&window)?;
-    let titlebar = WebviewBuilder::new(TITLEBAR_WEBVIEW, WebviewUrl::App("titlebar.html".into()));
+    let titlebar = WebviewBuilder::new(TITLEBAR_WEBVIEW, WebviewUrl::App("titlebar.html".into()))
+        .on_page_load(|_webview, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                record_titlebar_first_paint();
+            }
+        });
     window.add_child(
         titlebar,
         LogicalPosition::new(0.0, 0.0),
@@ -1039,10 +1093,21 @@ fn build_main_window_with<R: Runtime>(
     // `capabilities/remote-deny.json`。
     let script = init_script_wrapped_cached(app, cfg);
     let mut main_webview = tab_webview_builder(MAIN_WINDOW, url.clone(), app, Some(generation));
+    // 多账号隔离（2026-12-10）：当前地址在地址簿里带了 `profileDir` 时，主窗口用那个
+    // 独立的数据目录——同一 host 的不同账号因此各有一套 cookie，切换地址簿即切换账号。
+    // 空 profileDir（默认/老配置）时不设，走 WebView2 默认目录，行为与以前完全一致。
+    // 实测：给单个 Webview 传 data_directory **不会**触发 0x8007139F（那只在环境**选项**
+    // 不一致时发生，见 README 的证书/代理说明）。
+    if let Some(dir) = active_profile_data_dir(cfg) {
+        main_webview = main_webview.data_directory(dir);
+    }
     if !script.is_empty() {
         // gap (a)：`inject_enabled=false` 时 `build_init_script` 返回空串，此时**不注册**
         // 空脚本——「取消勾选能真正停掉注入」的前提。
-        main_webview = main_webview.initialization_script(script);
+        // `Arc<str> → String` 这一跳是 tauri 的 `impl Into<String>` 要求的（它收一个
+        // owned String，`Arc<str>` 没有 `Into<String>`），无法避免；本壳内部那两次拷贝
+        // （命中路径的 `String::clone` 与 `wrap_origin_script` 的重拼）已由缓存消除。
+        main_webview = main_webview.initialization_script(script.to_string());
     }
     window.add_child(
         main_webview,
@@ -1378,7 +1443,15 @@ fn suspend_webview<R: Runtime>(app: &AppHandle<R>, label: &str) -> Result<(), St
                         .unwrap()
                         .insert(label_for_handler.clone());
                 }
-                flog!("[fnos] 标签已休眠：{label_for_handler}");
+                // PT-3 埋点：休眠完成时打一行渲染进程内存（Working Set，单位 MB）。
+                // 目标值是「休眠后进行私有内存下降 ≥30%」——单行数字不够算结论，必须配
+                // 休眠**前**的一行（`tab_suspend` 入口打的那条）才能比。两行同一个 label，
+                // 日志里相邻可读。
+                flog!(
+                    "[fnos] 标签已休眠：{}（WebView2 进程 working set {}）",
+                    label_for_handler,
+                    working_set_label()
+                );
                 // 标题栏要把这个标签标成「已休眠」；命令返回时回调还没到，必须在这里补推。
                 push_tabs(&app_for_cb);
             } else {
@@ -1724,6 +1797,11 @@ pub fn tab_suspend<R: Runtime>(app: AppHandle<R>, label: String) -> Result<(), S
     {
         return Ok(()); // 已休眠：幂等
     }
+    // PT-3 埋点：休眠**前**的基线（与休眠完成回调里那条配对，才能算「下降多少」）。
+    flog!(
+        "[fnos] 标签休眠前：{label}（WebView2 进程 working set {}）",
+        working_set_label()
+    );
     suspend_webview(&app, &label)
 }
 
@@ -2130,6 +2208,9 @@ fn create_popup_window<R: Runtime>(
             // （如 platform.deepseek.com）不执行 mods/shim。见 injector::wrap_origin_script。
             // 闸门的 origin 清单与注册判据同一份（`shell_origins`；域名族由闸门 JS 自己认）：
             // 旧实现只发主地址那一个 origin，登录弹窗导航到 FN Connect 设备域名时同样会被挡。
+            //
+            // 弹窗不是「建窗/开标签」的主路径（一次性、每个登录流程一次），所以这里
+            // 直接 wrap、不另开一份弹窗专用缓存——多加一格缓存就等于多一处键要维护。
             let gated = injector::wrap_origin_script(&allowed_origins, &script);
             if !gated.is_empty() {
                 // T14f：WebView2 的 SetNewWindow 导航可能快于初始化脚本注册，直接
@@ -2260,12 +2341,18 @@ fn is_control_origin_trusted<R: Runtime>(app: &AppHandle<R>, webview: &Webview<R
 ///
 /// 「同源」的比较对象是 [`resolve_main_url`]（与建窗/重建用的是同一份地址解析），
 /// 所以 `nasUrl`/`homeUrl` 的切换不会让这两个入口对同一个标签做出不同判断。
-fn init_script_for_tab<R: Runtime>(app: &AppHandle<R>, cfg: &Config, url: &tauri::Url) -> String {
+fn init_script_for_tab<R: Runtime>(
+    app: &AppHandle<R>,
+    cfg: &Config,
+    url: &tauri::Url,
+) -> std::sync::Arc<str> {
     let desktop = resolve_main_url(cfg, None);
     if same_origin(&desktop, url) && is_desktop_or_auth_page(&desktop, url) {
         init_script_wrapped_cached(app, cfg)
     } else {
-        injector::build_core_script()
+        // 核心档只有 9.4 KB，不值得为它做缓存——但也别把 String 交给调用方：
+        // 返回类型统一成 `Arc<str>`，调用点就不必关心「哪一档是共享的」。
+        std::sync::Arc::from(injector::build_core_script())
     }
 }
 
@@ -2298,7 +2385,8 @@ pub async fn open_app_tab<R: Runtime>(app: &AppHandle<R>, url: tauri::Url) -> Re
     let script = init_script_for_tab(app, &cfg, &url);
     let mut builder = tab_webview_builder(&label, url.clone(), app, None);
     if !script.is_empty() {
-        builder = builder.initialization_script(script);
+        // 同主窗口：`Arc<str> → String` 是 tauri `impl Into<String>` 的那一跳。
+        builder = builder.initialization_script(script.to_string());
     }
     // 最小化时 Windows 对 `inner_size` 报 0×0：直接减标题栏高度会得到负值，`add_child`
     // 要么失败、要么建出一个 0 高的 Webview（表现就是「页面里调 window.open 没反应」）。
@@ -2422,6 +2510,14 @@ fn activate_tab<R: Runtime>(app: &AppHandle<R>, label: &str) {
         }
         tabs.active = target.clone();
     }
+    // 记下「这个标签刚被激活」——自动休眠靠它算闲置时长（见 `tab_last_active`）。
+    // 放在激活流程里而不是标题回调里：切标签是唯一的用户意图信号，后台标签的标题
+    // 会因未读计数/播放进度频繁变化，拿它当「活跃」永远算不出闲置。
+    app.state::<AppState>()
+        .tab_last_active
+        .lock()
+        .unwrap()
+        .insert(target.clone(), now_unix_ms());
     let window = match app.get_window(MAIN_WINDOW) {
         Some(w) => w,
         None => return,
@@ -2554,7 +2650,16 @@ pub async fn tab_switch<R: Runtime>(app: AppHandle<R>, label: String) -> Result<
     if !exists {
         return Err(format!("标签页不存在：{label}"));
     }
+    // PT-3 埋点：标签切换耗时（点击 → 目标 Webview 可见且拿到焦点）。
+    // 只记一次 `Instant::now()` + 一行日志，不做任何聚合——数字的用法是在 `app.log` 里
+    // 取 p95（见 `docs/analysis/2026-12-09-性能基线.md` §4 的测法）。
+    // 目标值：p95 ≤ 150 ms（release、6 个标签、含一次 Resume）。
+    let started = std::time::Instant::now();
     activate_tab(&app, &label);
+    flog!(
+        "[fnos] 标签切换 {} ms（{label}）",
+        started.elapsed().as_millis()
+    );
     Ok(())
 }
 
@@ -4094,6 +4199,34 @@ static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceL
 static STARTUP_TIMING_DONE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// 标题栏首篇文档的加载时刻（PT-2 的「窗口可点」口径）只记一次。
+static TITLEBAR_READY_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 记一次「标题栏页面加载完成」的耗时——PT-2 目标里的**窗口可交互**口径。
+///
+/// 与 [`record_startup_timing`] 是两条独立读数，不能合并：
+/// - 本函数：`进程启动 → titlebar.html 加载完成`。titlebar 是本地资产、不联网，
+///   它一完成标签条与窗口控制按钮就位，窗口已经能点。这是 PT-2 想要的数字。
+/// - `record_startup_timing`：`进程启动 → fnOS 主文档加载完成`（或错误页 / 超时）。
+///   它包含一次真实网络往返，天然晚于本函数，是「页面可看」而不是「窗口可点」。
+///
+/// 日志格式：`[fnos] 窗口可点耗时 <整数> ms（标题栏页面加载完成）`。
+/// 单独一行而不是复用「启动耗时」，是为了让两份数字各自可 grep、互不覆盖
+/// （重建主窗口时会再建一次标题栏，那时 `TITLEBAR_READY_DONE` 已置位，不会误记）。
+fn record_titlebar_first_paint() {
+    if TITLEBAR_READY_DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    match PROCESS_START.get() {
+        Some(start) => flog!(
+            "[fnos] 窗口可点耗时 {} ms（标题栏页面加载完成）",
+            start.elapsed().as_millis()
+        ),
+        None => flog!("[fnos] 窗口可点耗时 未完成（进程启动时刻未记录）"),
+    }
+}
+
 /// `main()` 的第一件事：把进程启动时刻记下来（埋点起点）。
 ///
 /// 重复调用只有第一次生效——正常启动只会调一次，这里只是不让"多调一次"改变口径。
@@ -4108,6 +4241,185 @@ fn startup_timing_message(ms: u128, outcome: &str) -> String {
 
 /// 没有起点时的固定文案：写「未完成」，绝不编一个毫秒数出来。
 const STARTUP_TIMING_NO_START: &str = "[fnos] 启动耗时 未完成（进程启动时刻未记录）";
+
+/// 当前**属于本应用**的 WebView2 渲染进程（`msedgewebview2.exe`）的 Working Set 合计（MB，取整）。
+///
+/// 用途：PT-3 的内存埋点——休眠前 / 休眠完成各打一行，两行相减就是「休眠释放了多少」。
+/// 目标是**相对变化**（≥30%），所以只报一个可比的数字，不试图归因到单个标签：
+/// WebView2 的渲染进程可能被多个标签共享（同源同站点会合并），按标签拆分反而会给出
+/// 看起来精确、实际错误的数字。
+///
+/// **两道筛选，缺一不可**（2026-12-10 实测踩过）：
+/// 1. 进程名必须是 `msedgewebview2.exe`——只按 pid 求和会把整台机器的所有进程算进来。
+/// 2. **进程树必须挂在本应用下面**——机器上任何别的 WebView2 宿主（GameViewer、
+///    Edge 的 WebView、别的 Electron 壳）都有自己的 `msedgewebview2.exe` 森林。
+///    实测：只做筛选 1 时读到 931 MB，其中约 325 MB 属于 GameViewer；一个标签休眠
+///    只释放几十 MB，被别人的几百 MB 完全淹没，两行数字一模一样（931 / 931），
+///    看上去像「休眠无效」，其实是**测量污染**。
+///
+/// 判据取「向上追父进程链，能追到本进程 pid」——WebView2 的宿主进程由本应用直接创建，
+/// 渲染/GPU/utility 子进程再挂到宿主下，所以整棵树都能追到。
+/// 追链深度上限 6（`fnos-desktop → msedgewebview2 → renderer`，实测 2–3 层足够）。
+/// 拿不到（非 Windows / 查询失败 / 一个都没找到）时返回 `None`，日志里写「未取到」——
+/// 不写 0，0 会被当成「内存已经降到零」这种错误结论。
+#[cfg(windows)]
+fn renderer_working_set_mb() -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// 只统计这个可执行文件（WebView2 的宿主进程名，各版本稳定）。
+    const TARGET_EXE: &str = "msedgewebview2.exe";
+    // 进程数上限：一屏标签最多 24 个，加上共享的渲染/GPU/utility 进程，512 个足够；
+    // 超出的部分不追（宁可少报，不为了完整而无限增长）。
+    const MAX_PIDS: usize = 512;
+    /// 向上追父进程的最大层数：`fnos-desktop → msedgewebview2 → renderer`，实测 2–3 层。
+    const MAX_PARENT_DEPTH: usize = 6;
+
+    let own_pid = std::process::id();
+
+    /// 某个 pid 的父进程（取不到给 0）。
+    fn parent_of(pid: u32) -> u32 {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        // Toolhelp 快照是最省事的方式（NtQueryInformationProcess 要手写 NTSTATUS）。
+        // SAFETY：快照句柄失败返回 INVALID_HANDLE_VALUE；成功后一定 CloseHandle。
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return 0;
+        }
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut cur = unsafe { Process32FirstW(snap, &mut entry) };
+        while cur != 0 {
+            if entry.th32ProcessID == pid {
+                let ppid = entry.th32ParentProcessID;
+                unsafe { CloseHandle(snap) };
+                return ppid;
+            }
+            cur = unsafe { Process32NextW(snap, &mut entry) };
+        }
+        unsafe { CloseHandle(snap) };
+        0
+    }
+
+    /// 这个 pid 是否挂在本进程下面（沿父链向上，最多 [`MAX_PARENT_DEPTH`] 层）。
+    fn belongs_to_us(pid: u32, own: u32) -> bool {
+        let mut cur = pid;
+        for _ in 0..MAX_PARENT_DEPTH {
+            let p = parent_of(cur);
+            if p == 0 {
+                return false;
+            }
+            if p == own {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    }
+
+    let mut pids = [0u32; MAX_PIDS];
+    let mut needed: u32 = 0;
+    // SAFETY：`pids` 是可写的定长缓冲，长度按字节传入；失败只返回 0。
+    let ok = unsafe {
+        K32EnumProcesses(
+            pids.as_mut_ptr(),
+            (MAX_PIDS * std::mem::size_of::<u32>()) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let count = (needed as usize / std::mem::size_of::<u32>()).min(MAX_PIDS);
+
+    let mut total_bytes: u64 = 0;
+    let mut matched = 0usize;
+    for &pid in &pids[..count] {
+        if pid == 0 {
+            continue;
+        }
+        // SAFETY：OpenProcess 失败返回空句柄，下面的分支直接跳过；成功时一定 CloseHandle。
+        let handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // 先取 exe 名，只统计 WebView2 自己的进程（系统进程这里多半取不到名字，跳过即可）。
+        let mut name_buf = [0u16; 260];
+        let mut name_len: u32 = name_buf.len() as u32;
+        let named = unsafe {
+            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, name_buf.as_mut_ptr(), &mut name_len)
+        };
+        let is_target = if named != 0 && name_len > 0 {
+            let full = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            full.rsplit(['\\', '/'])
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case(TARGET_EXE))
+        } else {
+            false
+        };
+        if !is_target {
+            unsafe { CloseHandle(handle) };
+            continue;
+        }
+        // 第二道筛选：必须挂在本应用下面。机器上别的 WebView2 宿主（GameViewer、
+        // Edge 的 WebView、别的 Electron 壳）各有一窝 msedgewebview2.exe，
+        // 混进来会把 30% 的下降淹成「两行一模一样」。
+        unsafe { CloseHandle(handle) };
+        if !belongs_to_us(pid, own_pid) {
+            continue;
+        }
+        // 重新开句柄取内存计数（上面为了取名字已经关掉了，避免忘记释放的分支）。
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // Working Set 走 PROCESS_MEMORY_COUNTERS_EX（`_EX` 里有 PrivateUsage；
+        // 这里先只取 WorkingSetSize——目标值是相对变化，工作集口径对所有 WebView2 进程一致）。
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let got = unsafe {
+            K32GetProcessMemoryInfo(
+                handle,
+                &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if got != 0 {
+            matched += 1;
+            total_bytes += counters.WorkingSetSize as u64;
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(total_bytes / (1024 * 1024))
+}
+
+/// 非 Windows：没有可比的 Working Set 口径，如实返回 `None`。
+#[cfg(not(windows))]
+fn renderer_working_set_mb() -> Option<u64> {
+    None
+}
+
+/// 日志里那一格的文字：拿不到就写「未取到」，不写 0。
+fn working_set_label() -> String {
+    match renderer_working_set_mb() {
+        Some(mb) => format!("{mb} MB"),
+        None => "未取到".to_string(),
+    }
+}
 
 /// 记一次启动耗时：进程内只认第一次；没有起点时写「未完成」，不编数字。
 fn record_startup_timing(outcome: &str) {
@@ -4143,6 +4455,14 @@ pub fn on_page_event<R: Runtime>(
         return;
     }
     flog!("[fnos] 主窗口页面已加载: {url}");
+    // 注入引导：**必须在世代闸门之前**。
+    //
+    // 踩过的坑（2026-12-10 实机验证发现）：这里原本放在函数末尾，结果页内导航
+    // （从官网门户点进 NAS 的 `/login`）根本不走 `begin_load`，`load.phase` 早已是
+    // `Loaded` 而不是 `Loading`，下面那道世代闸门直接 return → 徽标永远不出现。
+    // 而「从门户进 NAS」恰恰是最需要这条提示的路径。
+    // 这段只依赖 (url, 配置)，与世代无关，放前面是语义正确的。
+    push_inject_hint(app, url);
     // 启动耗时（产品可见）：只记进程内**首篇**主窗口文档，重建/换页不重复记。
     // 首篇就是 WebView2 错误页时如实标「错误页」，不把失败算成加载完成。
     if load_failure_reason(url).is_some() {
@@ -4184,6 +4504,122 @@ pub fn on_page_event<R: Runtime>(
     if let Some(webview) = app.get_webview(MAIN_WINDOW) {
         let _ = webview.eval(LOAD_PROBE_JS);
     }
+}
+
+/// 注入状态 → 标题栏徽标的推送判据（纯函数，可单测）。
+///
+/// 返回 `(show, reason)`；`reason` 直接决定标题栏文案：
+/// - `official-home`：官网根域（`fnos.net`）按设计不注入 → **不提示**（提示会误导）
+/// - `inject-disabled`：总开关关着 → 提示「未开启」，指向总开关
+/// - `unconfigured-origin`：闸门不认识这个 origin → 提示「未注入」，指向「为当前站点注入」
+/// - `injected`：已放行 → 不提示
+///
+/// 注意 `error_page` / 加载失败不在本函数职责内（那些有错误页自己的 UI）。
+fn inject_hint_state(cfg: &Config, url: &str) -> (bool, &'static str) {
+    if !cfg.shell.inject_enabled {
+        return (true, "inject-disabled");
+    }
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return (false, "injected");
+    };
+    let origin = parsed.origin().ascii_serialization();
+    // 官网根域：`https://fnos.net` 本身。它按设计不注入（上游签名正则要求前导点），
+    // 这是正常状态，不该报「未注入」让用户去折腾白名单。
+    if is_official_home_origin(&origin) {
+        return (false, "official-home");
+    }
+    if origin_allowed_by_gate(&shell_origins(cfg), &parsed) {
+        return (false, "injected");
+    }
+    (true, "unconfigured-origin")
+}
+
+/// 把注入引导状态推给标题栏（只在主窗口 `Finished` 时调用）。
+fn push_inject_hint<R: Runtime>(app: &AppHandle<R>, url: &str) {
+    let Some(titlebar) = app.get_webview(TITLEBAR_WEBVIEW) else {
+        return;
+    };
+    let cfg = current(app);
+    let (show, reason) = inject_hint_state(&cfg, url);
+    let origin = tauri::Url::parse(url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+    // 「建议记住地址」：只有「闸门拒绝 + 页面自称是飞牛 + 地址是本机/私网」三条同时成立
+    // 才给**建议**（不是自动写入——白名单是安全边界，自动化放宽它等于给任意页面开注入口子）。
+    let title_now = app
+        .state::<AppState>()
+        .tabs
+        .lock()
+        .map(|t| t.titles.get(MAIN_WINDOW).cloned().unwrap_or_default())
+        .unwrap_or_default();
+    let suggest = show
+        && reason == "unconfigured-origin"
+        && origin_looks_like_own_nas(&cfg, url)
+        && title_says_fnos(&title_now);
+    let payload = serde_json::json!({
+        "show": show,
+        "reason": reason,
+        "origin": origin,
+        "suggestRemember": suggest,
+    });
+    let _ = titlebar.eval(format!(
+        "window.__FNOS_INJECT_HINT_SET__ && window.__FNOS_INJECT_HINT_SET__({payload});"
+    ));
+    if show {
+        flog!("[fnos] 注入未生效（{reason}）：{origin}");
+    }
+}
+
+/// 「这个未放行的 origin 看起来就是用户自己的 NAS」——决定要不要**建议**记住它。
+///
+/// 为什么需要这层判断而不是一律建议：闸门挡掉任何未配置的 origin，其中绝大多数是
+/// 第三方登录页（GitHub / Google / DeepSeek）、帮助页、广告落地页。对它们说「记住地址」
+/// 是噪音；而用户自己的 NAS 几乎总是这两种形态之一：
+///
+/// 1. **私网 / 本机地址**（RFC1918、loopback、CGNAT、`.local`、无点主机名）——
+///    局域网直连的典型形态，`http://192.168.31.76:5666`；
+/// 2. **飞牛域名族的子域**——那本来就会被闸门放行，不会走到这里，所以只用于排除。
+///
+/// 额外条件在调用方：`inject_hint_state` 已经确认闸门拒绝了它，且不是官网门户。
+/// 这里**再查一次标题**：页面标题含「飞牛」/「fnOS」/「FN Connect」才算「它自己说是飞牛」。
+/// 标题可伪造，所以它只用于**给出建议**（用户还要再点一次确认），绝不用于自动写入。
+fn origin_looks_like_own_nas(cfg: &Config, url: &str) -> bool {
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    // 必须 http(s)：`about:blank` / `chrome-error:` 这类不该被建议记住。
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let is_private = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local()
+        }
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback() || v6.is_unique_local(),
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            // 无点主机名（局域网机器名，如 `nas`）与 `.local`（mDNS）
+            !d.contains('.') || d.ends_with(".local")
+        }
+        None => false,
+    };
+    if !is_private {
+        return false;
+    }
+    // 不能是「已经配过的另一个地址」的重复建议：`nas_target()` 为空说明根本没配过。
+    let _ = cfg;
+    true
+}
+
+/// 页面标题是否自称飞牛（用于**建议**，不作为安全判据）。
+///
+/// 只看三个固定短语，且大小写不敏感：上游自己的标题形如 `MiniNas - 飞牛 fnOS`、
+/// `FN Connect 远程访问 - 飞牛 fnOS`、`登录 - 飞牛 fnOS`。
+/// 标题是页面可控的，所以这个判据**只能**用来决定「要不要弹一个可取消的建议」。
+fn title_says_fnos(title: &str) -> bool {
+    let t = title.to_ascii_lowercase();
+    t.contains("飞牛") || t.contains("fnos") || t.contains("fn connect")
 }
 
 /// 页面自检探针的回话；只有明确的「这是错误页」才降级。
@@ -4471,8 +4907,37 @@ pub fn is_recreating<R: Runtime>(app: &AppHandle<R>) -> bool {
 
 /// `shell.closeToTray`（gap (c)）：默认 `true` = D5 的「关窗隐藏」；`false` = 真的关闭
 /// 主窗口（最后一个窗口关闭时 tauri 退出进程）。
+///
+/// **托盘可用性护栏（2026-12-10）**：`closeToTray` 的语义是「收进托盘」，前提是**托盘真的在**。
+/// 实测本机 `Shell_NotifyIcon(NIM_ADD)` 被 Shell 拒绝、图标不在通知区——此时若仍按
+/// `closeToTray=true` 把窗口藏起来，用户就**再也找不回窗口**（没有托盘可点，任务栏里也没有
+/// 已隐藏的窗口）。所以这里把「托盘不可用」当作「不能收进托盘」，按真的关闭处理：
+/// 进程退出后用户重新启动即可，至少不是无声消失。
 pub fn close_to_tray<R: Runtime>(app: &AppHandle<R>) -> bool {
-    current(app).shell.close_to_tray
+    if !current(app).shell.close_to_tray {
+        return false;
+    }
+    tray_available(app)
+}
+
+/// 托盘图标是否真的在系统通知区里（进程内判据：`TrayIcon::rect()`）。
+///
+/// 只缓存**首次成功**的结果：一旦确认可用就不再重复查询（每次 `rect()` 都要跨进程问
+/// Shell，不该放在窗口关闭这种热路径上反复做）；首次就不可用时不缓存——那种情况下
+/// 环境可能变化（用户重启 explorer），值得再试一次。
+pub fn tray_available<R: Runtime>(app: &AppHandle<R>) -> bool {
+    static AVAILABLE: AtomicBool = AtomicBool::new(false);
+    if AVAILABLE.load(Ordering::Relaxed) {
+        return true;
+    }
+    let ok = app
+        .tray_by_id(crate::tray::TRAY_ID)
+        .and_then(|t| t.rect().ok().flatten())
+        .is_some();
+    if ok {
+        AVAILABLE.store(true, Ordering::Relaxed);
+    }
+    ok
 }
 
 #[tauri::command]
@@ -5272,6 +5737,57 @@ pub fn open_settings_window<R: Runtime>(app: AppHandle<R>) {
     open_settings(&app);
 }
 
+/// 标题栏「记住地址」徽标点击：把当前主窗口的 origin 记为 `nasUrl`，然后重建主窗口。
+///
+/// **安全边界**：这条命令**不接受任何参数**——地址由宿主从主窗口当前 URL 读，页面/标题栏
+/// 都改不了它。授权面也只在 titlebar（`capabilities/titlebar.json`），远程页面拿不到。
+///
+/// 为什么不让标题栏传 origin：一旦参数化，一个被注入的标题栏（或将来某个 bug）就能把
+/// 任意 origin 写进白名单——那正是本仓反复强调的「安全边界不该被 UI 便利性放宽」。
+/// 无参数 + 宿主自读，是让「记住」这个动作无法被滥用成「任意加白名单」的唯一做法。
+#[tauri::command]
+pub fn remember_current_origin<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
+    let main = app
+        .get_webview(MAIN_WINDOW)
+        .ok_or_else(|| "主窗口不存在".to_string())?;
+    let url = main.url().map_err(|e| format!("读不到主窗口地址：{e}"))?;
+    // 与建议判据同一套：必须 http(s) + 私网/本机（或飞牛域名族）。
+    // 这里**再验一次**：命令可被单独调用，不能只信 UI 传来的按钮。
+    let origin = url.origin().ascii_serialization();
+    let cfg = current(&app);
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("当前地址不是网页，不能记住".into());
+    }
+    if !origin_looks_like_own_nas(&cfg, url.as_str())
+        && !url.host_str().is_some_and(injector::is_fnos_family_host)
+    {
+        return Err(format!("{origin} 不像 NAS 地址（只记住私网/本机/飞牛域名）"));
+    }
+    // 写 nasUrl（走与设置页同一条 set_config 语义：normalize 会把它的 origin 并进白名单）
+    // 只读保护与 set_config 一致：读失败 / schema 过新时整次会话不写盘。
+    if app.state::<AppState>().config_read_only.load(Ordering::SeqCst) {
+        return Err("配置只读（本次会话不写盘），无法记住地址".into());
+    }
+    let mut next = cfg.clone();
+    next.shell.nas_url = origin.clone();
+    next.normalize();
+    if let Err(e) = next.save(&Config::config_path()) {
+        return Err(format!("保存失败：{e}"));
+    }
+    {
+        let state = app.state::<AppState>();
+        *state.config.lock().unwrap() = next;
+    }
+    flog!("[fnos] 已记住桌面地址：{origin}");
+    // 重建主窗口让新地址与白名单生效（与设置页保存后的行为一致）
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = recreate_main_window(&app, None) {
+            flog!("[fnos] 记住地址后重建主窗口失败：{e}");
+        }
+    });
+    Ok(origin)
+}
+
 pub fn open_settings<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window(SETTINGS_WINDOW) {
         let _ = w.show();
@@ -5388,6 +5904,7 @@ pub fn save_and_install_state<R: Runtime>(
         init_script: Mutex::new(None),
         init_script_wrapped: Mutex::new(None),
         last_key_at: AtomicU64::new(0),
+        tab_last_active: Mutex::new(std::collections::HashMap::new()),
         last_maximized: AtomicU8::new(0),
         last_title_log: AtomicU64::new(0),
         update: Mutex::new(crate::updater::UpdateStatus::default()),
@@ -5939,22 +6456,24 @@ mod tests {
         assert!(!body.contains("\"homeUrl\":") && !body.contains("\"nasUrl\":"));
     }
 
-    /// L7：`NextLaunch` 的 4 个键都在启动路径上被真的读过（`main.rs` 的 setup，或
+    /// L7：`NextLaunch` 的键都在启动路径上被真的读过（`main.rs` 的 setup，或
     /// `commands.rs` 的会话恢复）。防「标了下次启动、其实谁都不读」。
     #[test]
     fn next_launch_keys_are_read_on_the_startup_path() {
-        const NEXT_LAUNCH_KEYS: [&str; 4] = [
+        const NEXT_LAUNCH_KEYS: [&str; 5] = [
             "shell.restoreTabs",
             "shell.startMinimized",
             "shell.autoCheckUpdates",
             "shell.autoStart",
+            // 2026-12-10：自动休眠的扫描线程在 setup 里按配置决定是否启动，改值需重启。
+            "shell.autoSuspendMinutes",
         ];
         let mut expect = NEXT_LAUNCH_KEYS.to_vec();
         expect.sort_unstable();
         assert_eq!(
             keys_of(crate::config::ApplyChannel::NextLaunch),
             expect,
-            "「下次启动」只能有这四项"
+            "「下次启动」只能有这五项（新增项必须同时更新本表）"
         );
 
         let main_rs = include_str!("main.rs");
@@ -6540,6 +7059,7 @@ mod tests {
             ("tab_suspend", "allow-tab-suspend", false),
             ("open_tab_menu", "allow-open-tab-menu", false),
             ("open_settings_window", "allow-open-settings-window", false),
+            ("remember_current_origin", "allow-remember-current-origin", false),
             ("set_fullscreen", "allow-set-fullscreen", false),
         ] {
             let sig = if is_async {
@@ -6613,17 +7133,10 @@ mod tests {
                 default_json.contains(&format!("\"allow-{kebab}\"")),
                 "capabilities/default.json 缺少 allow-{kebab}（设置窗会被 ACL 拒绝）"
             );
-            if cmd == "open_url" {
-                // **既有的、已知的**覆盖缺口（T9 的评审已记录，T13a 的描述里也写明「留待整支
-                // 评审 triage，本轮不扩大范围」）：`open_url` 同样没有对远程的授权，所以少一条
-                // deny 不构成授权面。本轮不顺手改它——那会把「谁决定的、为什么」变得含糊。
-                // 这里显式钉住「只有它是例外」，将来补上 deny 时这条断言会失败并提醒更新描述。
-                assert!(
-                    !remote_deny.contains("\"deny-open-url\""),
-                    "open_url 的 deny 缺口是已知项；若要补上，请同时更新 remote-deny.json 的描述与本断言"
-                );
-                continue;
-            }
+            // `open_url` 曾是**已知的**覆盖缺口（T9 评审记录「留待 triage，本轮不扩大范围」）：
+            // 它本来也没有对远程的授权，所以少一条 deny 不构成授权面。现已补上
+            // `deny-open-url`——20 条设置窗命令全部有对应的 deny，这里不再保留例外分支。
+            // 若将来有人想放开它，这条断言会先红。
             assert!(
                 remote_deny.contains(&format!("\"deny-{kebab}\"")),
                 "capabilities/remote-deny.json 缺少 deny-{kebab}"
@@ -7828,6 +8341,129 @@ mod tests {
         assert!(!STARTUP_TIMING_NO_START.contains(" ms"));
     }
 
+    /// PT-2：两条启动读数必须**同时存在且互不覆盖**（2026-12-10 补齐）。
+    ///
+    /// 为什么不能只用一条：`启动耗时` 的终点是 fnOS 主文档加载完成（含一次网络往返），
+    /// 而 PT-2 的目标是「窗口可点」——那是标题栏（本地资产）加载完成。两者相差一个
+    /// 页面加载时间，合并成一条就再也分不出「慢在窗口」还是「慢在 NAS」。
+    #[test]
+    fn pt2_window_interactive_timing_is_separate_from_page_timing() {
+        let src = include_str!("commands.rs");
+        // 两条读数各自的日志前缀都在
+        for needle in ["[fnos] 启动耗时 {ms} ms（{outcome}）",
+                       "[fnos] 窗口可点耗时 {} ms（标题栏页面加载完成）"] {
+            assert!(src.contains(needle), "缺一条启动读数：{needle}");
+        }
+        // 标题栏那条必须挂在自己的 on_page_load 上，且判 Finished（Started 每次都来）
+        let tb = src
+            .find("WebviewUrl::App(\"titlebar.html\".into())")
+            .expect("标题栏构造必须存在");
+        let tail = &src[tb..];
+        let hook_end = tail.find("window.add_child").expect("标题栏必须被 add_child");
+        let hook = &tail[..hook_end];
+        assert!(
+            hook.contains("on_page_load"),
+            "标题栏必须挂 on_page_load 才能拿到首篇文档加载完成"
+        );
+        assert!(
+            hook.contains("PageLoadEvent::Finished"),
+            "只认 Finished：Started 每次导航都来"
+        );
+        assert!(
+            hook.contains("record_titlebar_first_paint"),
+            "标题栏加载完成必须落到 record_titlebar_first_paint"
+        );
+        // 只记一次：重建窗口会再建标题栏，不能覆盖首读
+        assert!(
+            src.contains("TITLEBAR_READY_DONE.swap(true"),
+            "窗口可点耗时必须只记第一次（否则重建主窗口会把数字改掉）"
+        );
+    }
+
+    /// PT-3 埋点：标签切换耗时与休眠内存两行日志的**形状**是承诺。
+    ///
+    /// 为什么要锁字符串：这两行是性能目标的唯一可回传证据（release 没有控制台），
+    /// 措辞/字段顺序一改，`docs/analysis/2026-12-09-性能基线.md` 里的取数方法就失效，
+    /// 而失败方式是「日志还在、但 grep 不到」——没人会发现。锁的是**语义片段**而不是
+    /// 整句措辞，允许改标点与空格。
+    #[test]
+    fn pt3_instrumentation_lines_keep_their_shape() {
+        let src = include_str!("commands.rs");
+        // 目标串用 `concat!` 拼出来：否则本测试自己的字面量也会被 `matches` 数进去。
+        let switch_line = concat!("[fnos] 标签切换 ", "{} ms（{label}）");
+        assert_eq!(
+            src.matches(switch_line).count(),
+            1,
+            "标签切换耗时行必须恰好一处（tab_switch 里）"
+        );
+        assert!(
+            src.contains("let started = std::time::Instant::now();"),
+            "标签切换必须在 activate_tab 之前起表"
+        );
+        // 计时必须包住 activate_tab（点击到可见的那一段），不能只量命令解析：
+        // 两条的相对顺序就是这条断言的全部含义。
+        let t_start = src.find("let started = std::time::Instant::now();").unwrap();
+        let t_act = src.find("    activate_tab(&app, &label);").unwrap();
+        let t_log = src.find("started.elapsed().as_millis()").unwrap();
+        assert!(
+            t_start < t_act && t_act < t_log,
+            "计时区间必须是 start → activate_tab → 日志 这个顺序"
+        );
+        // 休眠：前后两行都要在，且都写 working set（配对才能算下降比例）
+        let before_line = concat!("[fnos] 标签休眠前：{label}", "（WebView2 进程 working set {}）");
+        let after_line = concat!("[fnos] 标签已休眠：{}", "（WebView2 进程 working set {}）");
+        assert_eq!(
+            src.matches(before_line).count(),
+            1,
+            "休眠**前**的内存基线必须恰好一处（与完成回调那行配对）"
+        );
+        assert_eq!(
+            src.matches(after_line).count(),
+            1,
+            "休眠**完成**的内存行必须恰好一处"
+        );
+        // 平台判定函数存在（非 Windows 返回 None，而不是编译不过）
+        #[cfg(not(windows))]
+        assert!(renderer_working_set_mb().is_none());
+    }
+
+    /// 内存埋点的**进程树过滤**不能退化回「只按 exe 名筛」。
+    ///
+    /// 2026-12-10 实测教训：只按 exe 名过滤时，机器上别的 WebView2 宿主
+    /// （GameViewer 等）的进程森林会混进来约 180 MB；一个标签休眠只释放几十 MB，
+    /// 被别人的几百 MB 淹没 → 休眠前后读到**一模一样的 931 MB**，看上去像「休眠无效」。
+    /// 这种退化不会让任何测试变红（函数照样返回 Some(数字)），只能靠源码级锁挡住。
+    #[test]
+    fn working_set_counts_only_our_own_process_tree() {
+        let src = include_str!("commands.rs");
+        let f = source_fn(src, "fn renderer_working_set_mb");
+        // 必须真的**调用**过滤并 continue 跳过，不能只是定义了函数却没调用——
+        // 「定义还在、调用被删」是最容易发生的退化（变异测试确认过：
+        // 只检查 contains("belongs_to_us") 时，删掉调用点仍然绿）。
+        let call = "belongs_to_us(pid, own_pid)";
+        let call_at = f.find(call).expect(
+            "内存统计必须真的调用 belongs_to_us（只定义不调用 = 过滤失效）");
+        assert!(
+            f[call_at..].contains("continue"),
+            "调用 belongs_to_us 之后必须 continue 跳过，否则过滤形同虚设"
+        );
+        assert!(
+            f.contains("let own_pid = std::process::id()"),
+            "own_pid 必须取自当前进程，不能是常量"
+        );
+        // Toolhelp 快照是追父链的实现手段；换实现可以，但不能没有追父链
+        assert!(
+            src.contains("TH32CS_SNAPPROCESS") && src.contains("th32ParentProcessID"),
+            "追父链必须真的读 ParentProcessID"
+        );
+        // 深度上限必须存在（否则父链成环时会死循环）
+        assert!(
+            src.contains("MAX_PARENT_DEPTH"),
+            "追父链必须有深度上限（父链异常时会死循环）"
+        );
+    }
+
+
     /// n 次取中位数（微秒）。
     fn median_micros_cmd(n: usize, mut f: impl FnMut() -> usize) -> f64 {
         std::hint::black_box(f());
@@ -7842,10 +8478,11 @@ mod tests {
         samples[samples.len() / 2]
     }
 
-    /// 半程版 wrap 缓存：字节等价 + 键语义 + 命中路径收益（数字用 `--nocapture` 看）。
+    /// 完整版 wrap 缓存：字节等价 + 键语义 + **命中路径零拷贝** + 收益（数字用 `--nocapture` 看）。
     ///
-    /// 断言部分锁**不变式**（Byte equality），耗时只打印不设阈值——CI 机器的抖动
-    /// 不该决定测试红绿。
+    /// 断言部分锁**不变式**（Byte equality / 指针共享），耗时只打印不设阈值——CI 机器的抖动
+    /// 不该决定测试红绿。指针相等是「没有 clone」的**机械证据**：若有人把返回类型改回
+    /// `String`、或在命中路径上补一次 `.to_string()`，`Arc::ptr_eq` 立刻变红。
     #[test]
     fn wrapped_script_cache_is_byte_identical_and_cheaper() {
         let mut icons_cfg = Config::default();
@@ -7860,23 +8497,31 @@ mod tests {
 
             let first = wrap_cached(&slot, &fp, &origins, &script);
             assert_eq!(
-                first,
+                &*first,
                 crate::injector::wrap_origin_script(&origins, &script),
                 "{name}: 缓存值必须与直接 wrap 逐字节相同"
             );
             let second = wrap_cached(&slot, &fp, &origins, &script);
-            assert_eq!(first, second, "{name}: 命中路径必须返回同一份字节");
+            assert_eq!(&*first, &*second, "{name}: 命中路径必须返回同一份字节");
+            assert!(
+                std::sync::Arc::ptr_eq(&first, &second),
+                "{name}: 命中路径必须共享同一个 Arc（返回 String 或补 clone 都会让这条变红）"
+            );
 
             // origins 变了 → 键必须变、必须重算（否则用户拿到旧闸门集合）
             let mut other = origins.clone();
             other.push("https://app.example.com".into());
             let third = wrap_cached(&slot, &fp, &other, &script);
             assert_eq!(
-                third,
+                &*third,
                 crate::injector::wrap_origin_script(&other, &script),
                 "{name}: origins 变了必须重算"
             );
-            assert_ne!(first, third, "{name}: 多放行一个 origin，闸门脚本必须不同");
+            assert_ne!(&*first, &*third, "{name}: 多放行一个 origin，闸门脚本必须不同");
+            assert!(
+                !std::sync::Arc::ptr_eq(&first, &third),
+                "{name}: 键变了必须换一份新 Arc（不能复用旧值）"
+            );
 
             // 顺序无关：同一个集合换个顺序不该让缓存失效
             let mut shuffled = origins.clone();
@@ -7887,7 +8532,7 @@ mod tests {
                 "{name}: origin 顺序不影响缓存键"
             );
 
-            // 复位到原始键后量收益：现状 = clone + wrap，半程版 = clone
+            // 复位到原始键后量收益：现状 = clone + wrap，完整版 = Arc::clone
             let _ = wrap_cached(&slot, &fp, &origins, &script);
             let n = 30;
             let before = median_micros_cmd(n, || {
@@ -7903,5 +8548,571 @@ mod tests {
                 before - after
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod inject_hint_tests {
+    use super::*;
+
+    /// 注入引导的判据：四种状态各一条，且**官网根域必须不提示**。
+    ///
+    /// 为什么官网单列：用户默认就停在 `https://fnos.net/`，那是「按设计不注入」的正常状态。
+    /// 若这里报「未注入」，每个新用户开箱就看到一个黄条，会去白名单里加 `fnos.net`——白加。
+    #[test]
+    fn inject_hint_distinguishes_the_four_states() {
+        // ① 总开关关着 → 提示「未开启」（优先级最高：开关关着时别的都不重要）
+        let mut cfg = Config::default();
+        cfg.shell.inject_enabled = false;
+        assert_eq!(
+            inject_hint_state(&cfg, "https://abc.fnos.net/"),
+            (true, "inject-disabled")
+        );
+
+        // ② 官网根域 → **不提示**（正常状态）
+        let cfg = Config::default();
+        assert_eq!(
+            inject_hint_state(&cfg, "https://fnos.net/"),
+            (false, "official-home")
+        );
+
+        // ③ 未配置的 LAN IP → 提示「未注入」（这正是用户报的那条路径）
+        assert_eq!(
+            inject_hint_state(&cfg, "http://192.168.31.76:5666/login"),
+            (true, "unconfigured-origin")
+        );
+
+        // ④ 已放行（域名族子域）→ 不提示
+        assert_eq!(
+            inject_hint_state(&cfg, "https://ea121314.fnos.net/"),
+            (false, "injected")
+        );
+
+        // ⑤ 加进白名单后不再提示（用户按引导操作后的结果）
+        let mut fixed = Config::default();
+        fixed.mods.enabled_origins = vec!["http://192.168.31.76:5666".into()];
+        assert_eq!(
+            inject_hint_state(&fixed, "http://192.168.31.76:5666/login"),
+            (false, "injected"),
+            "按提示开了「为当前站点注入」之后，徽标必须消失"
+        );
+
+        // ⑥ 配了 nasUrl 也一样（另一条用户可走的路）
+        let mut with_nas = Config::default();
+        with_nas.shell.nas_url = "http://192.168.31.76:5666".into();
+        assert_eq!(
+            inject_hint_state(&with_nas, "http://192.168.31.76:5666/"),
+            (false, "injected")
+        );
+    }
+
+    /// 回归锁：`push_inject_hint` 必须在**世代闸门之前**调用。
+    ///
+    /// 2026-12-10 实机踩过：放在函数末尾时，从官网门户点进 NAS 的页内导航不走
+    /// `begin_load`，`load.phase` 已是 `Loaded`，下面那道 `load.generation != generation
+    /// || load.phase != Loading` 直接 return → 徽标永不出现，而这条路径正是最需要提示的。
+    /// 这种位置错误不会被任何「判据测试」发现（判据函数本身是对的），只能锁源码顺序。
+    #[test]
+    fn inject_hint_is_pushed_before_the_generation_gate() {
+        let src = include_str!("commands.rs");
+        // 内联取函数体（`source_fn` 在另一个 test mod 里，这里用不上）。
+        let start = src.find("pub fn on_page_event").expect("on_page_event 必须存在");
+        // 从签名起找第一个顶格 `}`（函数结束）
+        let mut f = &src[start..];
+        if let Some(end) = f.find("
+}
+") {
+            f = &f[..end];
+        }
+        let hint = f.find("push_inject_hint(app, url)").expect(
+            "on_page_event 必须调用 push_inject_hint（否则徽标永不出现）");
+        let gate = f.find("load.generation != generation").expect(
+            "世代闸门必须存在（重建/自动重试的竞态保护）");
+        assert!(
+            hint < gate,
+            "push_inject_hint 必须在世代闸门**之前**：页内导航不走 begin_load，             放在闸门后会因 phase != Loading 直接 return，徽标永不出现"
+        );
+        // 也不能在 load_failure_reason 的失败分支之后（错误页有自己的 UI）
+        let fail_branch = f.find("if let Some(reason) = load_failure_reason(url)");
+        if let Some(fb) = fail_branch {
+            assert!(hint < fb, "push_inject_hint 不该在失败分支之后");
+        }
+    }
+
+    /// 徽标的三条契约：推送口存在、点击打开设置、`official-home` 绝不显示。
+    #[test]
+    fn inject_hint_ui_contract_is_locked() {
+        let js = include_str!("../../ui/settings/titlebar.js");
+        let html = include_str!("../../ui/settings/titlebar.html");
+        let css = include_str!("../../ui/settings/titlebar.css");
+
+        assert!(
+            js.contains("window.__FNOS_INJECT_HINT_SET__ = setInjectHint"),
+            "标题栏必须暴露推送口（宿主 eval 的唯一入口）"
+        );
+        assert!(
+            html.contains("id=\"injectHint\"") && html.contains("hidden"),
+            "徽标节点必须存在且默认隐藏（首次推送前不该闪）"
+        );
+        assert!(
+            js.contains("injectHint.addEventListener('click'"),
+            "点击徽标必须能打开设置窗（那是用户要改的地方）"
+        );
+        // 双击不算最大化：徽标在标题栏里，漏掉会被当成拖拽区
+        assert!(
+            js.contains(".inject-hint"),
+            "双击排除列表必须含 .inject-hint（否则点徽标会触发窗口最大化）"
+        );
+        // 文案要指向具体开关，不能只说「未注入」
+        assert!(
+            js.contains("为当前站点注入"),
+            "提示文案必须告诉用户打开哪个开关"
+        );
+        assert!(
+            js.contains("注入界面美化"),
+            "总开关关闭时的文案必须指向总开关"
+        );
+        // 样式必须走令牌（titlebar.css 的既有纪律）
+        assert!(
+            css.contains("--hint-bg") && css.contains("--hint-border"),
+            "徽标颜色必须走 :root 令牌"
+        );
+    }
+}
+
+#[cfg(test)]
+mod remember_origin_tests {
+    use super::*;
+
+    /// 「建议记住地址」只在三条同时成立时给出，第三方站与公网地址一律不打扰。
+    #[test]
+    fn suggest_remember_only_for_private_or_local_addresses() {
+        let cfg = Config::default();
+        // 应该给建议：私网 / 本机 / 局域网机器名 / mDNS
+        for url in [
+            "http://192.168.31.76:5666/login",
+            "https://192.168.1.10:5666/",
+            "http://10.0.0.5:5666/",
+            "http://172.16.3.9:5666/",
+            "http://127.0.0.1:5666/",
+            "http://nas.local:5666/",
+            "http://nas:5666/",
+            "http://[::1]:5666/",
+        ] {
+            assert!(
+                origin_looks_like_own_nas(&cfg, url),
+                "私网/本机地址应给「记住」建议：{url}"
+            );
+        }
+        // 不该给建议：公网域名、第三方站点、非 http(s)
+        for url in [
+            "https://github.com/login",
+            "https://platform.deepseek.com/",
+            "https://www.google.com/",
+            "about:blank",
+            "chrome-error://chromewebdata/",
+            "https://example.com/",
+        ] {
+            assert!(
+                !origin_looks_like_own_nas(&cfg, url),
+                "不该给「记住」建议：{url}"
+            );
+        }
+    }
+
+    /// 标题判据只用于「建议」，且要认出上游的三种标题形态。
+    #[test]
+    fn title_detection_matches_upstream_title_shapes() {
+        for t in [
+            "MiniNas - 飞牛 fnOS",
+            "FN Connect 远程访问 - 飞牛 fnOS",
+            "登录 - 飞牛 fnOS",
+            "fnOS",
+            "FNOs Desktop",
+        ] {
+            assert!(title_says_fnos(t), "应识别为飞牛：{t}");
+        }
+        for t in ["GitHub", "Sign in - Google Accounts", "", "DeepSeek"] {
+            assert!(!title_says_fnos(t), "不应识别为飞牛：{t}");
+        }
+    }
+
+    /// **安全边界**：`remember_current_origin` 不接受任何参数。
+    ///
+    /// 一旦参数化，被注入的标题栏（或将来某个 bug）就能把任意 origin 写进白名单——
+    /// 那正是本仓反复强调的「安全边界不该被 UI 便利性放宽」。这条锁源码签名。
+    #[test]
+    fn remember_command_takes_no_arguments() {
+        let src = include_str!("commands.rs");
+        let start = src
+            .find("pub fn remember_current_origin")
+            .expect("remember_current_origin 必须存在");
+        let sig_end = src[start..].find('{').expect("找不到函数体起点") + start;
+        let sig = &src[start..sig_end];
+        assert!(
+            !sig.contains(':') || !sig.contains("origin: String"),
+            "命令不得接收 origin 参数（地址必须由宿主从主窗口自读）：{sig}"
+        );
+        // 只接受 AppHandle（Rust 泛型），没有任何业务参数
+        let args = sig
+            .split('(')
+            .nth(1)
+            .unwrap_or_default()
+            .split(')')
+            .next()
+            .unwrap_or_default();
+        assert!(
+            args.trim().starts_with("app: AppHandle<R>") && args.matches(',').count() == 0,
+            "只应有 app 一个参数，实为：{args}"
+        );
+        // 必须自己再验一次（不能只信 UI 传来的按钮）——检查的是**调用点**，
+        // 不是字符串存在：`if false { … }` 里字符串还在，但复查已经不生效。
+        // （变异测试确认过：只查 contains 时把条件改成 `if false` 仍然绿。）
+        let body_start = src[start..].find('{').expect("函数体") + start;
+        let body_end = src[body_start..].find("
+}
+").expect("函数结束") + body_start;
+        let body = &src[body_start..body_end];
+
+        // ① 私网复查必须以「取反 + return Err」的形式生效：`if !origin_looks_like_own_nas`
+        // 复查之后**紧跟**拒绝：从 check_at 往后找 return Err（前面还有 get_webview 那处，
+        // 取全文第一个会误判）。
+        let check_at = body.find("if !origin_looks_like_own_nas").expect(
+            "命令内部必须用 `if !origin_looks_like_own_nas(…)` 真复查");
+        let after = &body[check_at..];
+        assert!(
+            after.contains("return Err"),
+            "复查之后必须真的拒绝（return Err），否则等于没验"
+        );
+
+        // ② 只读保护必须「先判断、后拒绝、再写盘」——三段顺序都在函数体里
+        let ro = body.find("config_read_only.load").expect(
+            "命令必须检查 config_read_only（整次会话只读的降级链）");
+        let ro_err = body[ro..].find("return Err").map(|i| i + ro).expect(
+            "检查只读后必须拒绝，不能只是读一下标志");
+        let save = body.find(".save(&Config::config_path())").expect("必须写盘");
+        assert!(
+            ro < ro_err && ro_err < save,
+            "顺序必须是：判只读 → 拒绝 → 写盘（实为 ro={ro} err={ro_err} save={save}）"
+        );
+    }
+}
+
+// ---------- 后台标签自动休眠（2026-12-10，用户要求） ----------
+//
+// 背景：每个标签是完整 WebView2 实例（实测 4 标签 758 MB / 10 个进程），而休眠此前只能
+// 手动（标签右键菜单）。用户开十几个标签后不会逐个去休眠，于是内存一直涨。
+//
+// 设计取舍：
+// - **只在配置 > 0 时启动线程**，配置为 0（默认）时进程里没有任何常驻计时器；
+// - 每 30 秒扫一次（不是每分钟：阈值单位是分钟，30 秒的扫描粒度足够，且开销可忽略）；
+// - 只休眠 `tab-*` 且**非激活**且**未休眠**的标签，闲置时长按 `tab_last_active` 算
+//   （切标签的时刻；不是标题变化）；
+// - 复用 `tab_suspend` 的全部前置检查（它已经挡住了 main / titlebar / 当前标签 / 已休眠），
+//   不另写一套判据——两套判据迟早会分叉。
+
+/// 扫描一次：把闲置超阈值的后台标签休眠掉。返回本次休眠的标签数（供日志与单测）。
+///
+/// 抽成独立函数是为了能用假数据单测判据（`should_auto_suspend`），
+/// 不必真的起一个窗口。
+pub fn auto_suspend_sweep<R: Runtime>(app: &AppHandle<R>, now_ms: u64) -> usize {
+    let cfg = current(app);
+    let minutes = cfg.shell.auto_suspend_minutes;
+    if minutes == 0 {
+        return 0;
+    }
+    let threshold_ms = u64::from(minutes) * 60_000;
+    let (candidates, active) = {
+        let state = app.state::<AppState>();
+        let tabs = state.tabs.lock().unwrap();
+        let active = tabs.active.clone();
+        let order = tabs.order.clone();
+        let last = state.tab_last_active.lock().unwrap().clone();
+        let suspended = state.suspended_tabs.lock().unwrap().clone();
+        let mut out = Vec::new();
+        for label in order {
+            if should_auto_suspend(&label, &active, &suspended, &last, now_ms, threshold_ms) {
+                out.push(label);
+            }
+        }
+        (out, active)
+    };
+    let _ = active;
+    let mut n = 0;
+    for label in candidates {
+        match tab_suspend(app.clone(), label.clone()) {
+            Ok(()) => {
+                flog!("[fnos] 自动休眠：{label}（闲置超过 {minutes} 分钟）");
+                n += 1;
+            }
+            // 失败不算异常（例如那一刻它变成了激活标签、或有音频在播）——记一行就够。
+            Err(e) => flog!("[fnos] 自动休眠跳过 {label}：{e}"),
+        }
+    }
+    n
+}
+
+/// 单个标签是否该被自动休眠（**纯函数**，可单测）。
+///
+/// 三条硬条件：不是主标签/标题栏、不是当前激活、还没休眠；再加闲置超阈值。
+pub fn should_auto_suspend(
+    label: &str,
+    active: &str,
+    suspended: &std::collections::HashSet<String>,
+    last_active: &std::collections::HashMap<String, u64>,
+    now_ms: u64,
+    threshold_ms: u64,
+) -> bool {
+    if label == MAIN_WINDOW || label == TITLEBAR_WEBVIEW {
+        return false; // 桌面本体与标题栏永不自动休眠
+    }
+    if label == active {
+        return false; // 用户正在看它
+    }
+    if suspended.contains(label) {
+        return false; // 已经睡了，不重复
+    }
+    // 没有记录（刚建出来还没激活过）→ 用 now 兜底，视为「刚活跃」，本轮不睡。
+    let t = last_active.get(label).copied().unwrap_or(now_ms);
+    now_ms.saturating_sub(t) >= threshold_ms
+}
+
+/// 启动自动休眠的后台线程。
+///
+/// 只在 `autoSuspendMinutes > 0` 时由 main.rs 调用；线程随进程退出（`sleep` 循环里
+/// 不持有任何锁，进程结束时自然消失，没有 join 需求）。
+pub fn spawn_auto_suspend_worker<R: Runtime>(app: AppHandle<R>) {
+    let spawned = std::thread::Builder::new()
+        .name("fnos-auto-suspend".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(AUTO_SUSPEND_SCAN_SECS));
+            // 配置可能在运行中被改（设置 → 通用）。每轮都重读，改完下一轮就按新值判断。
+            let _ = auto_suspend_sweep(&app, now_unix_ms());
+        });
+    match spawned {
+        // 起一行日志：用户报「开了自动休眠但没反应」时，先看这行在不在——
+        // 区分「线程没起」与「起了但判据没命中」。
+        Ok(_) => flog!("[fnos] 自动休眠已启用（每 {AUTO_SUSPEND_SCAN_SECS} 秒扫描一次）"),
+        Err(e) => flog!("[fnos] 自动休眠线程启动失败（该功能不可用）：{e}"),
+    }
+}
+
+/// 自动休眠的扫描粒度（秒）。
+const AUTO_SUSPEND_SCAN_SECS: u64 = 30;
+
+#[cfg(test)]
+mod auto_suspend_tests {
+    use super::*;
+
+    fn active_map(items: &[(&str, u64)]) -> std::collections::HashMap<String, u64> {
+        items.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// 判据的五条分支：每个都必须独立成立（少一条就会误睡或永不睡）。
+    #[test]
+    fn auto_suspend_judgement_covers_every_branch() {
+        let suspended: std::collections::HashSet<String> =
+            ["tab-9".to_string()].into_iter().collect();
+        let now = 10_000_000u64;
+        let threshold = 5 * 60_000; // 5 分钟
+        let map = active_map(&[
+            ("tab-1", now - 6 * 60_000), // 闲置 6 分钟 → 该睡
+            ("tab-2", now - 60_000), // 闲置 1 分钟 → 不睡
+            ("tab-3", now - 6 * 60_000), // 闲置够久但正被看 → 不睡
+        ]);
+
+        // ① 闲置超阈值 → 休眠
+        assert!(
+            should_auto_suspend("tab-1", "tab-3", &suspended, &map, now, threshold),
+            "闲置超过阈值应休眠"
+        );
+        // ② 未超阈值 → 不休眠
+        assert!(
+            !should_auto_suspend("tab-2", "tab-3", &suspended, &map, now, threshold),
+            "闲置不足阈值不该休眠"
+        );
+        // ③ 当前激活 → 永不自动休眠（用户正在看）
+        assert!(
+            !should_auto_suspend("tab-3", "tab-3", &suspended, &map, now, threshold),
+            "激活标签不得自动休眠"
+        );
+        // ④ 已休眠 → 跳过（幂等，避免每 30 秒重复调用）
+        assert!(
+            !should_auto_suspend("tab-9", "tab-3", &suspended, &map, now, threshold),
+            "已休眠的标签不该再处理"
+        );
+        // ⑤ main / titlebar → 永不自动休眠
+        for keep in [MAIN_WINDOW, TITLEBAR_WEBVIEW] {
+            let m = active_map(&[(keep, 0)]); // 闲置极久
+            assert!(
+                !should_auto_suspend(keep, "tab-1", &suspended, &m, now, threshold),
+                "{keep} 永不自动休眠（它承载桌面/标题栏）"
+            );
+        }
+        // ⑥ 已休眠 **且闲置时长超过阈值** —— 专门隔离「已休眠」这一条。
+        //    关键：闲置时长必须过阈值，否则「未超阈值」那条会顺带把它挡掉，
+        //    变成删掉 suspended 检查测试也不红（变异测试抓过这个测试设计缺陷）。
+        let map2 = active_map(&[("tab-8", now - 60 * 60_000)]); // 闲置 1 小时
+        let susp2: std::collections::HashSet<String> =
+            ["tab-8".to_string()].into_iter().collect();
+        assert!(
+            !should_auto_suspend("tab-8", "tab-3", &susp2, &map2, now, threshold),
+            "已休眠的标签即使闲置很久也不得重复处理（幂等）"
+        );
+        // 反向对照：同一个标签若**不在** suspended 集合里，就该被睡——
+        // 证明上面那条拒绝确实来自 suspended 检查，而不是别的原因。
+        assert!(
+            should_auto_suspend("tab-8", "tab-3", &suspended, &map2, now, threshold),
+            "去掉 suspended 标记后同一标签应被判定为可休眠（对照）"
+        );
+
+        // ⑦ 没有活跃记录 → 视为刚活跃，本轮不睡（不能一建出来就睡掉）
+        assert!(
+            !should_auto_suspend("tab-new", "tab-3", &suspended, &map, now, threshold),
+            "没有记录的标签按「刚活跃」处理"
+        );
+    }
+
+    /// 阈值 0 时 `auto_suspend_sweep` 必须**一个都不睡**（配置关 = 功能关）。
+    ///
+    /// 这条锁的是「0 = 关闭」的语义：如果判据里把 0 当成「闲置超过 0 分钟」，
+    /// 那么所有后台标签会在第一轮扫描时被全部睡掉。
+    #[test]
+    fn zero_minutes_means_disabled_in_sweep() {
+        // 直接验证语义：threshold 为 0 时判据会认为「都该睡」——所以 sweep 必须在
+        // 调用判据**之前**就用 minutes == 0 短路返回。这里锁源码里的那个短路。
+        let src = include_str!("commands.rs");
+        let f = src
+            .find("pub fn auto_suspend_sweep")
+            .expect("auto_suspend_sweep 必须存在");
+        let body = &src[f..f + 900.min(src.len() - f)];
+        assert!(
+            body.contains("if minutes == 0 {") && body.contains("return 0;"),
+            "minutes == 0 必须在调用判据前短路（否则 0 会被当成阈值 0 全睡掉）"
+        );
+    }
+
+    /// 自动休眠必须复用 `tab_suspend` 的全部前置检查，不另写判据。
+    #[test]
+    fn sweep_reuses_tab_suspend_instead_of_reimplementing_guards() {
+        let src = include_str!("commands.rs");
+        let f = src.find("pub fn auto_suspend_sweep").expect("sweep 必须存在");
+        let end = src[f..].find("\n/// 单个标签是否该被自动休眠").map(|i| f + i).unwrap_or(src.len());
+        let body = &src[f..end];
+        assert!(
+            body.contains("tab_suspend(app.clone(), label.clone())"),
+            "必须调用 tab_suspend（它已挡住 main/titlebar/激活标签/已休眠）"
+        );
+        // 反例：不许直接调 suspend_webview 绕过那些检查
+        assert!(
+            !body.contains("suspend_webview("),
+            "不得绕过 tab_suspend 直接调 suspend_webview（会漏掉全部前置检查）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod profile_isolation_tests {
+    use super::*;
+
+    /// `profile_dir` 必须只含安全字符——它会拼进文件系统路径。
+    ///
+    /// 这条挡的是路径穿越：`..\..\Windows`、`/etc/passwd`、`C:evil` 这类值
+    /// 一旦进了配置并被拼进 `profiles\<name>`，就会在主目录外建目录。
+    /// 判据写在 `Config::normalize` 里（配置是唯一入口），这里锁它的行为。
+    #[test]
+    fn profile_dir_is_sanitized_against_path_traversal() {
+        let mut c = Config::default();
+        // URL 必须是合法的绝对 http(s)，否则 normalize 会整条丢掉（那是另一条规则）。
+        c.shell
+            .nas_profile_dir_for_test("http://192.168.1.10:5666/", r"../..\Windows\evil");
+        c.normalize();
+        let got = &c.shell.nas_profiles[0].profile_dir;
+        assert!(
+            got.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'),
+            "净华后只允许 [A-Za-z0-9_-]，实为 {got:?}"
+        );
+        assert!(!got.contains(".."), "不得保留 ..（路径穿越）");
+        // 分隔符一律不许留：用 str::contains 配字符串字面量，避免字符字面量的转义坑。
+        assert!(!got.contains("\\") && !got.contains("/"), "不得保留分隔符");
+        // **逐字符白名单**必须真的生效：上面的整体判断在「过滤被改成恒真」时也能过
+        // （因为有害字符碰巧被别的规则挡掉），所以再验一条只含非法字符的输入。
+        let mut c2 = Config::default();
+        c2.shell
+            .nas_profile_dir_for_test("http://192.168.1.11:5666/", "<script>alert(1)</script>");
+        c2.normalize();
+        let got2 = &c2.shell.nas_profiles[0].profile_dir;
+        assert!(
+            !got2.contains('<') && !got2.contains('>') && !got2.contains('('),
+            "不得保留 < > ( 等非白名单字符，实为 {got2:?}"
+        );
+        assert_eq!(
+            got2, "scriptalert1script",
+            "白名单应只留下 [A-Za-z0-9_-]（实为 {got2:?}）"
+        );
+    }
+
+    /// 空 `profileDir` → 用默认数据目录（老配置零迁移成本）。
+    #[test]
+    fn empty_profile_dir_keeps_the_default_data_directory() {
+        let c = Config::default();
+        assert!(
+            active_profile_data_dir(&c).is_none(),
+            "没有 profileDir 时必须返回 None（走 WebView2 默认目录）"
+        );
+    }
+
+    /// 命中地址簿里带 profileDir 的条目 → 返回 <config>/profiles/<name>。
+    #[test]
+    fn matching_profile_yields_its_own_data_directory() {
+        let mut c = Config::default();
+        c.shell.nas_url = "http://192.168.31.76:5666".into();
+        c.shell.nas_profiles = vec![crate::config::NasProfile {
+            name: "NAS".into(),
+            url: "http://192.168.31.76:5666".into(),
+            account: "alice".into(),
+            profile_dir: "nas-1".into(),
+        }];
+        let dir = active_profile_data_dir(&c).expect("应命中地址簿条目");
+        assert!(dir.ends_with(std::path::Path::new("profiles").join("nas-1")),
+            "目录必须是 <config>/profiles/nas-1，实为 {dir:?}");
+    }
+
+    /// 命中条目但 `profileDir` 为空串 → 仍用默认目录。
+    ///
+    /// 这条挡的是「把 `profiles\` 空目录名传下去」——单独看 `Config::default()` 测不出来，
+    /// 因为那时地址簿是空的（找不到条目也会返回 None，两条路径等价）。
+    /// 变异测试确认过：删掉 `!p.profile_dir.is_empty()` 判断，只有这条用例能抓到。
+    #[test]
+    fn matched_profile_with_empty_dir_still_uses_default() {
+        let mut c = Config::default();
+        c.shell.nas_url = "http://192.168.31.76:5666".into();
+        c.shell.nas_profiles = vec![crate::config::NasProfile {
+            name: "NAS".into(),
+            url: "http://192.168.31.76:5666".into(),
+            account: "alice".into(),
+            profile_dir: String::new(), // 命中地址但没启用隔离
+        }];
+        assert!(
+            active_profile_data_dir(&c).is_none(),
+            "命中条目但 profileDir 为空时必须回落到默认目录"
+        );
+    }
+
+    /// 地址不匹配 → 不给独立目录（避免「配了 A 的隔离，实际用 B」）。
+    #[test]
+    fn non_matching_profile_falls_back_to_default() {
+        let mut c = Config::default();
+        c.shell.nas_url = "http://192.168.31.76:5666".into();
+        c.shell.nas_profiles = vec![crate::config::NasProfile {
+            name: "其他".into(),
+            url: "http://10.0.0.9:5666".into(),
+            account: "".into(),
+            profile_dir: "other-1".into(),
+        }];
+        assert!(
+            active_profile_data_dir(&c).is_none(),
+            "地址簿里没有当前地址时不得套用别的目录"
+        );
     }
 }

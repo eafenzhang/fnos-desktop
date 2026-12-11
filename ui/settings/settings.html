@@ -72,6 +72,7 @@
         </div>
       </div>
       <div class="card">
+        <div class="card-head"><span class="card-head-title">启动与窗口</span><span class="card-head-desc">托盘、开机自启、快捷键与注入总开关。</span></div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">关闭窗口时收到托盘</div>
@@ -132,6 +133,17 @@
           </div>
         </div>
         <div class="row">
+          <div class="row-main">
+            <div class="row-title">后台标签自动休眠</div>
+            <div class="row-desc">非当前标签闲置超过这个时长就休眠（释放渲染进程内存）；切回时自动唤醒。0 = 关闭。</div>
+          </div>
+          <div class="row-control">
+            <input class="input num" type="number" min="0" max="1440" step="1" data-patch="shell.autoSuspendMinutes" data-kind="number" aria-label="后台标签自动休眠（分钟）">
+            <span class="unit">分钟</span>
+          </div>
+        </div>
+                <div class="card-head"><span class="card-head-title">桌面地址与注入</span><span class="card-head-desc">NAS 地址、证书与站点注入范围。</span></div>
+<div class="row">
           <div class="row-main">
             <div class="row-title">桌面地址</div>
             <div class="row-desc">留空则从官网门户（fnos.net）进入；填 NAS 地址可直达桌面。</div>
@@ -194,6 +206,7 @@
         </div>
       </div>
       <div class="card">
+        <div class="card-head"><span class="card-head-title">NAS 地址簿</span><span class="card-head-desc">保存多个地址并一键切换。</span></div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">NAS 地址簿</div>
@@ -218,6 +231,7 @@
     <section class="panel" data-panel="appearance" aria-label="外观">
       <div class="panel-head"><div class="panel-heading"><h1>外观</h1><p class="panel-desc">主题色、字体与登录壁纸；保存后立即刷新桌面。</p></div><button class="btn" data-reset-scope="mods">恢复外观与桌面默认</button></div>
       <div class="card">
+        <div class="card-head"><span class="card-head-title">外观与字体</span><span class="card-head-desc">主题色、标题栏/启动台样式与字体覆盖。</span></div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">主题色</div>
@@ -330,6 +344,7 @@
     <section class="panel" data-panel="desktop" aria-label="桌面">
       <div class="panel-head"><div class="panel-heading"><h1>桌面</h1><p class="panel-desc">启动台与图标的呈现方式；保存后立即刷新桌面。</p></div><button class="btn" data-reset-scope="mods">恢复外观与桌面默认</button></div>
       <div class="card">
+        <div class="card-head"><span class="card-head-title">桌面布局与图标</span><span class="card-head-desc">Dock、图标网格与完美图标总开关。</span></div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">Dock 自动隐藏</div>
@@ -374,6 +389,7 @@
         </div>
       </div>
       <div class="card">
+        <div class="card-head"><span class="card-head-title">完美图标 · 逐项</span><span class="card-head-desc">逐个应用选择统一形状 / 仅遮罩 / 重绘。</span></div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">完美图标 · 逐项</div>
@@ -391,6 +407,7 @@
     <section class="panel" data-panel="update" aria-label="更新">
       <div class="panel-head"><div class="panel-heading"><h1>更新</h1><p class="panel-desc">检查并安装新版本；下载进度会实时显示。</p></div></div>
       <div class="card">
+        <div class="card-head"><span class="card-head-title">版本与下载</span><span class="card-head-desc">检查更新、下载镜像与网络代理。</span></div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">当前版本</div>
@@ -443,6 +460,7 @@
     <section class="panel" data-panel="advanced" aria-label="高级">
       <div class="panel-head"><div class="panel-heading"><h1>高级</h1><p class="panel-desc">页面代理、自定义代码与诊断工具；改动前请读每项说明。</p></div></div>
       <div class="card">
+        <div class="card-head"><span class="card-head-title">页面代理与自定义代码</span><span class="card-head-desc">WebView2 代理；自定义 CSS / JS 由总开关控制。</span></div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">页面代理</div>
@@ -473,6 +491,7 @@
         </div>
       </div>
       <div class="card">
+        <div class="card-head"><span class="card-head-title">登录与锁屏</span><span class="card-head-desc">登录页壁纸与锁屏默认用户名。</span></div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">登录壁纸</div>
@@ -493,6 +512,7 @@
         </div>
       </div>
       <div class="card">
+        <div class="card-head"><span class="card-head-title">配置文件与诊断</span><span class="card-head-desc">配置文件位置、运行日志、诊断导出与恢复默认。</span></div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">配置文件</div>
@@ -535,6 +555,7 @@
     <section class="panel" data-panel="about" aria-label="关于">
       <div class="panel-head"><div class="panel-heading"><h1>关于</h1><p class="panel-desc">版本信息、配置路径与许可声明。</p></div></div>
       <div class="card">
+        <div class="card-head"><span class="card-head-title">关于本应用</span><span class="card-head-desc">版本、上游资源与许可。</span></div>
         <div class="row">
           <div class="row-main">
             <div class="row-title">fnOS 桌面壳</div>

@@ -23,6 +23,14 @@
   --badge-bg: #20346b;
   --badge-fg: #cfe0ff;
   --badge-bg-hover: #2a478c;
+  /* 注入未生效徽标：琥珀色系，与蓝色「新版本」刻意区分
+   *（一个是「有好事」，一个是「有件事没成」）。
+   * 对比度：文字 9.88:1（远高于 AA 4.5）；边框对标题栏底色 6.57:1（高于非文本 3:1）。
+   * 深色底上一个暗底徽标只有 1.3:1，光靠底色看不出边界，所以描边必须够亮。 */
+  --hint-bg: #42330f;
+  --hint-border: #c79a30;
+  --hint-fg: #ffe4a8;
+  --hint-bg-hover: #524017;
   --toast-error-bg: #3a1f22;
   --toast-error-border: #6b3036;
   --toast-error-fg: #ffd7d5;
@@ -163,6 +171,20 @@ body {
 }
 .update-badge:hover { background: var(--badge-bg-hover); }
 .update-badge[hidden] { display: none; }
+
+/* 「未注入」徽标：当前页面交给闸门挡掉了（未配置的 origin），点击打开设置。
+ * 与更新徽标同一形状，但配色是琥珀（提示）而不是蓝（好消息）。
+ * 常驻而不是 toast：用户可能要过很久才注意到样式没生效，闪一下的提示会错过。 */
+.inject-hint {
+  flex: none; height: 20px; margin: 0 8px 0 0; padding: 0 9px;
+  border: 1px solid var(--hint-border); border-radius: 10px;
+  background: var(--hint-bg); color: var(--hint-fg);
+  font: 11px/18px "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  cursor: pointer;
+}
+.inject-hint:hover { background: var(--hint-bg-hover); }
+.inject-hint:focus-visible { outline: 2px solid var(--hint-border); outline-offset: 1px; }
+.inject-hint[hidden] { display: none; }
 
 /* ---------- 标题栏短提示 ----------
  * 必须落在 32px 栏内（Webview 会裁剪），所以单行、定高、居中。 */

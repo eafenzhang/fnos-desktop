@@ -60,6 +60,18 @@
   （4 MiB 轮转；`FNOS_LOG=0` 关）——release 版没有控制台，这是唯一可回传的现场。
   设置 → 高级「查看日志」可直接用记事本打开它；上报/分片日志每 2 秒最多一行并带
   「期间抑制 N 条」，页面刷标题不会把真正的排障证据冲掉。
+- **后台标签自动休眠**（默认关）：非当前标签闲置超过设定分钟数就 `TrySuspend`，切回时自动
+  唤醒；`main`（桌面本体）与标题栏永不自动休眠。判据只看「切标签的时刻」——后台标签的
+  标题会因未读计数/播放进度频繁变化，拿它算闲置永远算不出来。也保留手动入口（标签右键
+  「休眠标签」）。设置位置：通用 →「后台标签自动休眠」。
+  注意：`TrySuspend` 是**协作式** API，进程不销毁、内存只小幅回落（实测 Working Set −4%、
+  Private −9.9%），它的价值是让后台标签停止跑定时器/动画，不是「省一半内存」。
+- **多账号隔离（同 host 多账号）**：地址簿每条可以开「独立登录」，给那个地址一个专属
+  WebView2 用户数据目录（`%APPDATA%\com.fnos.desktop\profiles\<name>`），于是同一台 NAS
+  的不同账号各有一套 cookie，切换地址簿条目 = 切换账号。目录名由程序生成
+  （`[A-Za-z0-9_-]`，`normalize` 与 `sanitize` 双重过滤，防路径穿越），不接受用户输入。
+  实测给单个 Webview 传 `data_directory` **不会**触发 `0x8007139F`（那只在环境**选项**
+  不一致时发生）。
 - **Dock 自动隐藏**（`inject/dock.js`，默认关，设置里开）：平时滑出屏幕、指针顶到边缘
   热区才唤出；并把 Dock 让出的那条宽度还给桌面（样式层声明式回收，无闪烁）。全屏应用
   不再为 Dock 让位。
@@ -199,9 +211,9 @@ npm test                    # 前端契约测试（shim / bootstrap / dock / win
 | `src-tauri/src/` | Rust 侧：`paths`（配置/资源路径）、`config`（配置与归一化）、`injector`（注入载荷与资产嵌入）、`logfile`（release 版日志落盘）、`tray`（托盘）、`updater`（检查更新 / 自动下载 / 校验 / 静默安装）、`commands`（IPC + 窗口 / 错误页 / 加载观测 / 标签页） |
 | `src-tauri/inject/` | `shim.js`（页面侧 chrome.\* 兼容层 + 上报通道）、`bootstrap.js`（配置装配与注入闸门）、`dock.js`（Dock 自动隐藏 + 空间回收）、`keepalive.js`（登录保活）、`windowpos.js`（桌面内窗口居中 / 最大化往返跟随）、`keys.js`（标签快捷键 + 同源 iframe 转发） |
 | `src-tauri/assets/fnos-mods/` | 上游 vendored 资源 + `LICENSE` + `NOTICE`（provenance 与 SHA-256 表） |
-| `ui/settings/` | 设置窗前端（零依赖、零构建链）：`settings.html` / `settings-page.js`（分页设置 + 首次引导）、`bridge.js`（IPC 桥）、`page-items.js`（完美图标逐项数据层）、`titlebar.*`（一行式标签栏 / 右键菜单 / 更新徽标）、`error.html`（内置错误页） |
+| `ui/settings/` | 设置窗前端（零依赖、零构建链）：`settings.html` / `settings-page.js`（分页设置 + 首次引导）、`settings-pure.js`（纯函数层：origin 形状 / 代理预检 / URL 归一化 / 白名单——Rust 规则的 JS 镜像，可单测）、`bridge.js`（IPC 桥）、`page-items.js`（完美图标逐项数据层）、`titlebar.*`（一行式标签栏 / 右键菜单 / 更新徽标）、`error.html`（内置错误页） |
 | `src-tauri/scripts/` | `sign-windows.ps1`（可选 Authenticode 签名钩子；无证书时跳过） |
-| `tests/` | Node 契约测试（193 项）与 Rust 单测（175 项；源码 176 个 `#[test]`，1 个 `#[ignore]`）。数字随改动增长，以 `cargo test` / `node --test` 实测为准 |
+| `tests/` | Node 契约测试（241 项）与 Rust 单测（191 项；源码 192 个 `#[test]`，1 个 `#[ignore]`）。数字随改动增长，以 `cargo test` / `node --test` 实测为准 |
 | `docs/` | 设计文档与验收记录 |
 | `.github/workflows/` | 测试门禁 / 自动构建 / 发版 |
 
@@ -237,14 +249,27 @@ npm test                    # 前端契约测试（shim / bootstrap / dock / win
 - **未配置签名证书时安装包未签名**（见上）：SmartScreen 可能拦截；配置 CI Secrets 后自动签名。
 - **「忽略 HTTPS 证书错误」是 Webview 全局开关**：同一 Webview 里的第三方页面也不再校验证书，
   只应在可信网络开启。
-- **多 NAS 靠地址簿切换**：不同 host 的登录态天然隔离；**同一 host 的不同账号**仍共用
-  WebView2 登录态（没有独立数据目录）。
+- **多 NAS 靠地址簿切换**：不同 host 的登录态天然隔离。同一 host 的不同账号默认共用
+  WebView2 登录态；要给某个账号独立登录态，在地址簿那条上开「独立登录」（见上）。
 - **标签会话只保存 URL**：不保存页面内表单、滚动位置与应用内部状态；最多恢复 10 个标签。
-- **标签页上限 24 个**：每个标签都是完整 WebView2 实例，内存随标签数增长；休眠是**手动**的
-  （标签右键菜单「休眠标签」，走 WebView2 `TrySuspend`，见上文），**不自动休眠**——后台标签
-  不会自己释放内存，标签开多了要手动休眠。
-- **不要拷贝 `fnos-desktop.exe` 到别处运行**：副本会静默退出；从安装目录或
-  `target\<profile>\` 原地运行。
+- **标签页上限 24 个**：每个标签都是完整 WebView2 实例，内存随标签数增长。休眠有手动
+  （标签右键「休眠标签」）与自动（通用 →「后台标签自动休眠」，默认关）两种，都走
+  WebView2 `TrySuspend`。**别指望它大幅省内存**：实测休眠 3 个标签后 Working Set −4%、
+  Private −9.9%（`TrySuspend` 不销毁渲染进程，只让它低活跃）。
+- **单独拷贝 `fnos-desktop.exe` 可运行，但「关于」页的合规件打不开**：2026-12-10 实测，
+  只拷 exe（不带 `WebView2Loader.dll` / `fnos-mods\`）也能正常启动、注入与显示——此前
+  这里写「副本会静默退出」是把「脏环境下的渲染进程崩溃」误当成必然而已。真正要注意的是
+  **资源目录必须与 exe 同级**（`resource_dir()` 在 Windows 上就是主程序所在目录）：
+  缺 `fnos-mods\` 时「关于 → 查看许可 / 来源声明」会打不开文件，其余功能不受影响。
+  正常安装（NSIS）会把资源一并落盘，无需关心这一条。
+- **别把 exe 放在带 `Low` 完整性标签的目录里运行**：2026-12-10 实测，
+  `C:\Users\Administrator\DS Bot` 这类被打过 `Mandatory Label\Low Mandatory Level`
+  的目录会让其下的 exe 启动的进程被 Windows 强制降为 Low IL，于是
+  **托盘图标无法注册**（`Shell_NotifyIcon` 返回 `E_ACCESSDENIED`，且 `tray-icon`
+  把这个失败静默吞掉，日志里什么都看不到）。把 exe 放到普通目录（如安装位置
+  `%LOCALAPPDATA%\fnOS`）即恢复。自查：`icacls <目录>` 看有没有
+  `Mandatory Label\Low Mandatory Level`；也可用 `fnos-desktop.exe --tray-only`
+  单独测托盘（退出码 0=可用 / 4=不可用）。
 
 ## 合规
 

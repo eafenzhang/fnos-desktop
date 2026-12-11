@@ -10,3 +10,24 @@ ui/settings/icons/** -text
 
 # 其余文本文件按仓库默认处理
 *.md text
+
+# 仓库内的源码/文档**统一以 LF 入库**（`core.autocrlf=false`，blob 全是 LF）。
+#
+# 为什么显式写死：本仓的历史 blob 都是 LF，但开发机是 Windows。编辑器/脚本一旦把
+# 文件写成 CRLF，`git diff` 就会把整份文件报成「全删全增」（实测 commands.rs 一度
+# 显示 16019 行改动，真实改动 246 行），review 与 blame 全部失效。
+# `text=auto eol=lf` 让 git 在 add 时把工作区字节归一化成 LF 再入库——但**它只影响
+# 入库**，工作区仍是 CRLF；所以另有一条契约测试直接读工作区字节（见
+# `tests/contract.test.mjs` 的「工作区换行」用例）来挡「本地已经是 CRLF」这种状态。
+*.rs    text eol=lf
+*.js    text eol=lf
+*.mjs   text eol=lf
+*.json  text eol=lf
+*.toml  text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.html  text eol=lf
+*.css   text eol=lf
+*.nsh   text eol=lf
+*.ps1   text eol=lf
+*.md    text eol=lf
