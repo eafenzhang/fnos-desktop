@@ -423,58 +423,250 @@ pub struct KeyChannel {
 #[allow(dead_code)]
 pub const CONFIG_KEY_CHANNELS: [KeyChannel; 48] = [
     // 根段（1）
-    KeyChannel { key: "schemaVersion", channel: ApplyChannel::PersistedOnly, consumer: "config.rs 加载分支" },
+    KeyChannel {
+        key: "schemaVersion",
+        channel: ApplyChannel::PersistedOnly,
+        consumer: "config.rs 加载分支",
+    },
     // mods（25）
-    KeyChannel { key: "mods.enabledOrigins", channel: ApplyChannel::ReloadMain, consumer: "commands.rs shell_origins" },
-    KeyChannel { key: "mods.autoEnableSuspectedFnOS", channel: ApplyChannel::NextDocument, consumer: "content-script.js" },
-    KeyChannel { key: "mods.basePresetEnabled", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.windowAnimationBlurEnabled", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.titlebarStyle", channel: ApplyChannel::Immediate, consumer: "content-script.js / bootstrap.js" },
-    KeyChannel { key: "mods.launchpadStyle", channel: ApplyChannel::Immediate, consumer: "content-script.js / bootstrap.js" },
-    KeyChannel { key: "mods.desktopIconLayoutEnabled", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.desktopIconLayoutMode", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.desktopIconPerColumn", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.desktopIconPerColumnEnabled", channel: ApplyChannel::PersistedOnly, consumer: "config.rs 旧布尔迁移" },
-    KeyChannel { key: "mods.launchpadIconScaleEnabled", channel: ApplyChannel::ReloadMain, consumer: "injector.rs perfect_icon_enabled" },
-    KeyChannel { key: "mods.launchpadIconScaleSelectedKeys", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.launchpadIconMaskOnlyKeys", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.launchpadIconRedrawKeys", channel: ApplyChannel::Immediate, consumer: "content-script.js / config.rs retain" },
-    KeyChannel { key: "mods.launchpadIconRedrawMap", channel: ApplyChannel::Immediate, consumer: "content-script.js / config.rs retain" },
-    KeyChannel { key: "mods.brandColor", channel: ApplyChannel::Immediate, consumer: "content-script.js / config.rs normalize" },
-    KeyChannel { key: "mods.fontOverrideEnabled", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.fontFamily", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.fontMonospaceFamily", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.fontWeight", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.fontFeatureSettings", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.fontFaceName", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.fontUrl", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.customCodeEnabled", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "mods.lockscreenDefaultUsername", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
+    KeyChannel {
+        key: "mods.enabledOrigins",
+        channel: ApplyChannel::ReloadMain,
+        consumer: "commands.rs shell_origins",
+    },
+    KeyChannel {
+        key: "mods.autoEnableSuspectedFnOS",
+        channel: ApplyChannel::NextDocument,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.basePresetEnabled",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.windowAnimationBlurEnabled",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.titlebarStyle",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js / bootstrap.js",
+    },
+    KeyChannel {
+        key: "mods.launchpadStyle",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js / bootstrap.js",
+    },
+    KeyChannel {
+        key: "mods.desktopIconLayoutEnabled",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.desktopIconLayoutMode",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.desktopIconPerColumn",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.desktopIconPerColumnEnabled",
+        channel: ApplyChannel::PersistedOnly,
+        consumer: "config.rs 旧布尔迁移",
+    },
+    KeyChannel {
+        key: "mods.launchpadIconScaleEnabled",
+        channel: ApplyChannel::ReloadMain,
+        consumer: "injector.rs perfect_icon_enabled",
+    },
+    KeyChannel {
+        key: "mods.launchpadIconScaleSelectedKeys",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.launchpadIconMaskOnlyKeys",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.launchpadIconRedrawKeys",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js / config.rs retain",
+    },
+    KeyChannel {
+        key: "mods.launchpadIconRedrawMap",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js / config.rs retain",
+    },
+    KeyChannel {
+        key: "mods.brandColor",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js / config.rs normalize",
+    },
+    KeyChannel {
+        key: "mods.fontOverrideEnabled",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.fontFamily",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.fontMonospaceFamily",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.fontWeight",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.fontFeatureSettings",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.fontFaceName",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.fontUrl",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.customCodeEnabled",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "mods.lockscreenDefaultUsername",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
     // local（3）
-    KeyChannel { key: "local.customCssCode", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "local.customJsCode", channel: ApplyChannel::Immediate, consumer: "content-script.js" },
-    KeyChannel { key: "local.loginWallpaperFileName", channel: ApplyChannel::ReloadMain, consumer: "injector.rs load_wallpaper_from" },
+    KeyChannel {
+        key: "local.customCssCode",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "local.customJsCode",
+        channel: ApplyChannel::Immediate,
+        consumer: "content-script.js",
+    },
+    KeyChannel {
+        key: "local.loginWallpaperFileName",
+        channel: ApplyChannel::ReloadMain,
+        consumer: "injector.rs load_wallpaper_from",
+    },
     // shell（18）
-    KeyChannel { key: "shell.homeUrl", channel: ApplyChannel::ReloadMain, consumer: "commands.rs resolve_main_url" },
-    KeyChannel { key: "shell.nasUrl", channel: ApplyChannel::ReloadMain, consumer: "commands.rs resolve_main_url" },
-    KeyChannel { key: "shell.nasProfiles", channel: ApplyChannel::PersistedOnly, consumer: "settings-page.js 地址簿" },
-    KeyChannel { key: "shell.injectEnabled", channel: ApplyChannel::ReloadMain, consumer: "commands.rs payload_changed" },
-    KeyChannel { key: "shell.closeToTray", channel: ApplyChannel::Immediate, consumer: "commands.rs close_to_tray" },
-    KeyChannel { key: "shell.dockAutoHide", channel: ApplyChannel::Immediate, consumer: "commands.rs apply_to_page" },
-    KeyChannel { key: "shell.keepAliveMinutes", channel: ApplyChannel::Immediate, consumer: "commands.rs apply_to_page" },
+    KeyChannel {
+        key: "shell.homeUrl",
+        channel: ApplyChannel::ReloadMain,
+        consumer: "commands.rs resolve_main_url",
+    },
+    KeyChannel {
+        key: "shell.nasUrl",
+        channel: ApplyChannel::ReloadMain,
+        consumer: "commands.rs resolve_main_url",
+    },
+    KeyChannel {
+        key: "shell.nasProfiles",
+        channel: ApplyChannel::PersistedOnly,
+        consumer: "settings-page.js 地址簿",
+    },
+    KeyChannel {
+        key: "shell.injectEnabled",
+        channel: ApplyChannel::ReloadMain,
+        consumer: "commands.rs payload_changed",
+    },
+    KeyChannel {
+        key: "shell.closeToTray",
+        channel: ApplyChannel::Immediate,
+        consumer: "commands.rs close_to_tray",
+    },
+    KeyChannel {
+        key: "shell.dockAutoHide",
+        channel: ApplyChannel::Immediate,
+        consumer: "commands.rs apply_to_page",
+    },
+    KeyChannel {
+        key: "shell.keepAliveMinutes",
+        channel: ApplyChannel::Immediate,
+        consumer: "commands.rs apply_to_page",
+    },
     // 自动休眠的扫描线程只在启动时按配置决定是否起；改值后需重启才换线程。
-    KeyChannel { key: "shell.autoSuspendMinutes", channel: ApplyChannel::NextLaunch, consumer: "main.rs spawn_auto_suspend_worker" },
-    KeyChannel { key: "shell.updateMirrorPrefix", channel: ApplyChannel::Immediate, consumer: "updater.rs run_check" },
-    KeyChannel { key: "shell.updateProxy", channel: ApplyChannel::Immediate, consumer: "updater.rs run_check" },
-    KeyChannel { key: "shell.ignoreCertificateErrors", channel: ApplyChannel::RestartApp, consumer: "commands.rs additional_browser_args" },
-    KeyChannel { key: "shell.webviewProxy", channel: ApplyChannel::RestartApp, consumer: "commands.rs install_webview_browser_args" },
-    KeyChannel { key: "shell.restoreTabs", channel: ApplyChannel::NextLaunch, consumer: "commands.rs 启动会话恢复" },
-    KeyChannel { key: "shell.alwaysOnTop", channel: ApplyChannel::Immediate, consumer: "commands.rs 活窗口 set_always_on_top" },
-    KeyChannel { key: "shell.startMinimized", channel: ApplyChannel::NextLaunch, consumer: "main.rs" },
-    KeyChannel { key: "shell.globalHotkeyEnabled", channel: ApplyChannel::RestartApp, consumer: "main.rs hotkey::install" },
-    KeyChannel { key: "shell.autoCheckUpdates", channel: ApplyChannel::NextLaunch, consumer: "main.rs" },
-    KeyChannel { key: "shell.autoStart", channel: ApplyChannel::NextLaunch, consumer: "main.rs / autostart.rs" },
-    KeyChannel { key: "shell.window", channel: ApplyChannel::PersistedOnly, consumer: "commands.rs 建窗 / save_window_geom" },
+    KeyChannel {
+        key: "shell.autoSuspendMinutes",
+        channel: ApplyChannel::NextLaunch,
+        consumer: "main.rs spawn_auto_suspend_worker",
+    },
+    KeyChannel {
+        key: "shell.updateMirrorPrefix",
+        channel: ApplyChannel::Immediate,
+        consumer: "updater.rs run_check",
+    },
+    KeyChannel {
+        key: "shell.updateProxy",
+        channel: ApplyChannel::Immediate,
+        consumer: "updater.rs run_check",
+    },
+    KeyChannel {
+        key: "shell.ignoreCertificateErrors",
+        channel: ApplyChannel::RestartApp,
+        consumer: "commands.rs additional_browser_args",
+    },
+    KeyChannel {
+        key: "shell.webviewProxy",
+        channel: ApplyChannel::RestartApp,
+        consumer: "commands.rs install_webview_browser_args",
+    },
+    KeyChannel {
+        key: "shell.restoreTabs",
+        channel: ApplyChannel::NextLaunch,
+        consumer: "commands.rs 启动会话恢复",
+    },
+    KeyChannel {
+        key: "shell.alwaysOnTop",
+        channel: ApplyChannel::Immediate,
+        consumer: "commands.rs 活窗口 set_always_on_top",
+    },
+    KeyChannel {
+        key: "shell.startMinimized",
+        channel: ApplyChannel::NextLaunch,
+        consumer: "main.rs",
+    },
+    KeyChannel {
+        key: "shell.globalHotkeyEnabled",
+        channel: ApplyChannel::RestartApp,
+        consumer: "main.rs hotkey::install",
+    },
+    KeyChannel {
+        key: "shell.autoCheckUpdates",
+        channel: ApplyChannel::NextLaunch,
+        consumer: "main.rs",
+    },
+    KeyChannel {
+        key: "shell.autoStart",
+        channel: ApplyChannel::NextLaunch,
+        consumer: "main.rs / autostart.rs",
+    },
+    KeyChannel {
+        key: "shell.window",
+        channel: ApplyChannel::PersistedOnly,
+        consumer: "commands.rs 建窗 / save_window_geom",
+    },
 ];
 
 /// 品牌色明度的合法区间（HSL 的 L，取值 0.0–1.0）。
@@ -996,8 +1188,7 @@ fn sanitize_nas_profiles_field(obj: &mut Map<String, Value>, key: &str) {
                     }
                     // account：只记账号名（不存密码）。截断到 64 字符，控制字符按空白折掉，
                     // 与其他自由文本字段同一纪律（页面可控文本不能带进配置文件里乱长）。
-                    let raw_account =
-                        o.get("account").and_then(Value::as_str).unwrap_or("");
+                    let raw_account = o.get("account").and_then(Value::as_str).unwrap_or("");
                     let account: String = raw_account
                         .chars()
                         .map(|c| if c.is_control() { ' ' } else { c })
@@ -1250,7 +1441,12 @@ impl Config {
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                 .take(48)
                 .collect();
-            profiles.push(NasProfile { name, url, account, profile_dir });
+            profiles.push(NasProfile {
+                name,
+                url,
+                account,
+                profile_dir,
+            });
             if profiles.len() >= 8 {
                 break;
             }
@@ -1458,13 +1654,17 @@ mod tests {
             ]),
         );
         sanitize_nas_profiles_field(&mut shell, "nasProfiles");
-        let arr = shell.get("nasProfiles").and_then(Value::as_array).expect("应是数组");
+        let arr = shell
+            .get("nasProfiles")
+            .and_then(Value::as_array)
+            .expect("应是数组");
         assert_eq!(arr.len(), 2, "没有 url 的条目必须被丢掉");
         assert_eq!(arr[0]["profileDir"], "nas-1", "合法值原样保留");
         // 路径穿越 + 非法字符必须被白名单剔除
         let dir = arr[1]["profileDir"].as_str().unwrap_or_default();
         assert!(
-            dir.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            dir.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
             "profileDir 必须是白名单字符，实为 {dir:?}"
         );
         // 反斜杠用 raw string：字符字面量在这里容易被转义规则坑。
@@ -1763,7 +1963,9 @@ mod tests {
         let many: Vec<serde_json::Value> = (0..12)
             .map(|i| serde_json::json!({ "name": format!("n{i}"), "url": format!("https://n{i}.example/") }))
             .collect();
-        let mut c: Config = serde_json::from_value(serde_json::json!({ "shell": { "nasProfiles": many } })).unwrap();
+        let mut c: Config =
+            serde_json::from_value(serde_json::json!({ "shell": { "nasProfiles": many } }))
+                .unwrap();
         c.normalize();
         assert_eq!(c.shell.nas_profiles.len(), 8);
     }
@@ -1832,13 +2034,20 @@ mod tests {
         std::fs::write(&p, text).unwrap();
         let (c, report) = Config::load_with_report(&p);
         assert_eq!(c.schema_version, SCHEMA_VERSION);
-        assert_eq!(c.mods.brand_color, DEFAULT_BRAND_COLOR, "不能按旧 schema 解释新配置");
+        assert_eq!(
+            c.mods.brand_color, DEFAULT_BRAND_COLOR,
+            "不能按旧 schema 解释新配置"
+        );
         assert!(report.recovered_from_backup, "必须留 .bak 证据");
         assert_eq!(
             std::fs::read_to_string(dir.join("config.json.bak")).unwrap(),
             text
         );
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), text, "原文件不得被改写");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            text,
+            "原文件不得被改写"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2448,7 +2657,10 @@ mod tests {
             h.join().unwrap();
         }
         let (c, report) = Config::load_with_report(&p);
-        assert!(!report.read_failed && !report.recovered_from_backup, "结果必须是可解析的完整配置");
+        assert!(
+            !report.read_failed && !report.recovered_from_backup,
+            "结果必须是可解析的完整配置"
+        );
         assert!(
             (0..8).any(|i| c.mods.font_family == format!("ThreadFont{i}")),
             "落盘的必须是某一线程写出的完整配置，实际是：{}",
@@ -2584,7 +2796,11 @@ mod tests {
         c.mods.launchpad_icon_redraw_keys = vec!["/a/icon_1.png".into()];
         c.normalize();
         assert_eq!(
-            c.mods.launchpad_icon_redraw_map.keys().cloned().collect::<Vec<_>>(),
+            c.mods
+                .launchpad_icon_redraw_map
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
             vec!["/a/icon_1.png"],
             "不在 redrawKeys 里的 map 条目必须被清掉（这正是「取消重绘」落盘的方式）"
         );
@@ -2910,13 +3126,21 @@ mod tests {
     /// L1：表长 47、`key` 唯一、无未知段前缀，且 6 条通道的条数与会话契约 §2 的计数一致。
     #[test]
     fn key_channel_table_is_complete_and_unique() {
-        assert_eq!(CONFIG_KEY_CHANNELS.len(), 48, "契约 §2 的 47 键 + 自动休眠 1 键");
+        assert_eq!(
+            CONFIG_KEY_CHANNELS.len(),
+            48,
+            "契约 §2 的 47 键 + 自动休眠 1 键"
+        );
         let mut seen = std::collections::BTreeSet::new();
         for kc in CONFIG_KEY_CHANNELS.iter() {
             assert!(seen.insert(kc.key), "重复登记：{}", kc.key);
             match kc.key.split_once('.') {
                 // 根键没有段前缀，契约里只有 schemaVersion 一个
-                None => assert_eq!(kc.key, "schemaVersion", "根键只允许 schemaVersion：{}", kc.key),
+                None => assert_eq!(
+                    kc.key, "schemaVersion",
+                    "根键只允许 schemaVersion：{}",
+                    kc.key
+                ),
                 Some((section, name)) => {
                     assert!(
                         matches!(section, "mods" | "local" | "shell"),
@@ -2936,7 +3160,12 @@ mod tests {
                 }
             }
         }
-        let count = |c: ApplyChannel| CONFIG_KEY_CHANNELS.iter().filter(|k| k.channel == c).count();
+        let count = |c: ApplyChannel| {
+            CONFIG_KEY_CHANNELS
+                .iter()
+                .filter(|k| k.channel == c)
+                .count()
+        };
         assert_eq!(count(ApplyChannel::Immediate), 29, "即时");
         assert_eq!(count(ApplyChannel::ReloadMain), 6, "主窗口重建");
         assert_eq!(count(ApplyChannel::RestartApp), 3, "需重启");
@@ -2977,7 +3206,11 @@ mod tests {
         let value = serde_json::to_value(Config::default()).expect("默认配置必须可序列化");
         let mut derived = std::collections::BTreeSet::new();
         expand(&value, "", 0, &mut derived);
-        assert_eq!(derived.len(), 48, "默认配置展开后应恰好 48 个键（含自动休眠）：{derived:?}");
+        assert_eq!(
+            derived.len(),
+            48,
+            "默认配置展开后应恰好 48 个键（含自动休眠）：{derived:?}"
+        );
 
         let table: std::collections::BTreeSet<&str> =
             CONFIG_KEY_CHANNELS.iter().map(|kc| kc.key).collect();

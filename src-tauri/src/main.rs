@@ -44,8 +44,8 @@ fn main() {
 
     // 登录自启（--minimized）或用户设置「启动时最小化」：窗口照常建、页面照常加载，
     // 但不显示——托盘是唯一入口。
-    let start_minimized = autostart::wants_minimized(launch_args.iter())
-        || startup_cfg.shell.start_minimized;
+    let start_minimized =
+        autostart::wants_minimized(launch_args.iter()) || startup_cfg.shell.start_minimized;
 
     let result = tauri::Builder::default()
         // 标签右键菜单：原生菜单的选中回调（id 由 commands::open_tab_menu 生成）。
@@ -71,7 +71,11 @@ fn main() {
                 "[fnos] fnOS Desktop v{} 启动（pid {}，{}）",
                 env!("CARGO_PKG_VERSION"),
                 std::process::id(),
-                if start_minimized { "登录自启/最小化" } else { "正常启动" }
+                if start_minimized {
+                    "登录自启/最小化"
+                } else {
+                    "正常启动"
+                }
             );
             // ── 诊断入口：`--tray-only` 只装托盘、不建 WebView2，然后立即自检并退出。
             //
@@ -88,7 +92,11 @@ fn main() {
                             tray::integrity_label_for_log(),
                             if ok { "可用" } else { "不可用" }
                         );
-                        if ok { 0 } else { 4 }
+                        if ok {
+                            0
+                        } else {
+                            4
+                        }
                     }
                     Err(e) => {
                         logfile::flog!("[fnos] --tray-only：托盘创建失败 {e}");
@@ -107,8 +115,7 @@ fn main() {
             let (cfg, load_report) = commands::load_config(app.handle());
             // 配置没有可靠读到时（读失败 / 新 schema / 损坏回退），不要按内存里的默认值
             // 去改注册表——那会把用户真实的「开机自启」设置在不知情的情况下关掉。
-            let skip_autostart_sync =
-                load_report.read_failed || load_report.recovered_from_backup;
+            let skip_autostart_sync = load_report.read_failed || load_report.recovered_from_backup;
             let is_new_install = load_report.is_new;
             commands::save_and_install_state(app.handle(), &cfg, load_report);
             if !skip_autostart_sync {
@@ -128,8 +135,10 @@ fn main() {
             // 在 release 下就是「双击没反应」。这里改成「写日志 → 弹原生提示 → 以退出码 3 退出」，
             // 用户至少知道发生了什么、该怎么做（`ui_error::classify_startup_error` 是纯函数，有单测）。
             if let Err(e) = commands::build_main_window(app.handle(), url, &cfg, !start_minimized) {
-                let failure =
-                    ui_error::classify_startup_error("创建主窗口（WebView2 初始化）", &e.to_string());
+                let failure = ui_error::classify_startup_error(
+                    "创建主窗口（WebView2 初始化）",
+                    &e.to_string(),
+                );
                 logfile::flog!("{}", failure.log_line);
                 ui_error::show_failure(&failure);
                 // 不吞错：日志里有明确一行 + 退出码 3 与 panic(101)/正常(0) 区分开。

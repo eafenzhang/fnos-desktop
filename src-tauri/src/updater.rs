@@ -123,7 +123,9 @@ pub fn validate_mirror_prefix(prefix: &str) -> Result<String, String> {
     }
     let host = u.host_str().unwrap_or("");
     if host.is_empty() || !host_is_allowed_for_mirror(host) {
-        return Err(format!("镜像前缀的 host 不可用（{host}）：不得为本机 / 内网 / 保留地址"));
+        return Err(format!(
+            "镜像前缀的 host 不可用（{host}）：不得为本机 / 内网 / 保留地址"
+        ));
     }
     Ok(p.trim_end_matches('/').to_string())
 }
@@ -341,7 +343,10 @@ fn fail_or_keep_ready<R: Runtime>(
 ) {
     let message = message.into();
     if let Some(prev) = previous {
-        flog!("[fnos] 更新检查失败，但保留已下载包 {}：{message}", prev.version);
+        flog!(
+            "[fnos] 更新检查失败，但保留已下载包 {}：{message}",
+            prev.version
+        );
         edit_status(app, |s| {
             s.phase = phase::READY;
             s.message = format!("{message}；已下载的 {} 仍可安装。", prev.version);
@@ -471,9 +476,9 @@ fn asset_sha256(asset: &Value) -> Result<Option<String>, String> {
             let raw = value.as_str().ok_or_else(|| {
                 "release 资产的 digest 不是字符串，已拒绝（无法校验）".to_string()
             })?;
-            parse_sha256_digest(raw)
-                .map(Some)
-                .ok_or_else(|| format!("release 资产的 digest 无法识别（{raw}），已拒绝（无法校验）"))
+            parse_sha256_digest(raw).map(Some).ok_or_else(|| {
+                format!("release 资产的 digest 无法识别（{raw}），已拒绝（无法校验）")
+            })
         }
     }
 }
@@ -532,7 +537,10 @@ fn fetch_latest_release(proxy: Option<&ureq::Proxy>) -> Result<Value, String> {
     let body = builder
         .build()
         .get(RELEASES_LATEST_API)
-        .set("User-Agent", concat!("fnos-desktop/", env!("CARGO_PKG_VERSION")))
+        .set(
+            "User-Agent",
+            concat!("fnos-desktop/", env!("CARGO_PKG_VERSION")),
+        )
         .call()
         .map_err(|e| format!("{e}"))?
         .into_string()
@@ -608,10 +616,7 @@ pub fn cleanup_partial_downloads() {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
-            flog!(
-                "[fnos] 已清理中断的更新下载临时文件：{}",
-                path.display()
-            );
+            flog!("[fnos] 已清理中断的更新下载临时文件：{}", path.display());
         }
     }
 }
@@ -758,7 +763,10 @@ fn download_installer_with_progress(
     }
     if dest.exists() {
         // 存在但不可用（半截 / 哈希对不上）：删掉，绝不把它当安装包用
-        flog!("[fnos] 更新缓存不可用（体积或哈希不符），重新下载：{}", dest.display());
+        flog!(
+            "[fnos] 更新缓存不可用（体积或哈希不符），重新下载：{}",
+            dest.display()
+        );
         let _ = std::fs::remove_file(&dest);
     }
 
@@ -781,7 +789,10 @@ fn download_installer_with_progress(
     for attempt in 1..=DOWNLOAD_CONNECT_TRIES {
         match agent
             .get(&target)
-            .set("User-Agent", concat!("fnos-desktop/", env!("CARGO_PKG_VERSION")))
+            .set(
+                "User-Agent",
+                concat!("fnos-desktop/", env!("CARGO_PKG_VERSION")),
+            )
             .call()
         {
             Ok(resp) => {
@@ -814,8 +825,7 @@ fn download_installer_with_progress(
             last_err.unwrap_or_else(|| "未知错误".into())
         ));
     };
-    let mut file = std::fs::File::create(&part)
-        .map_err(|e| format!("写安装包失败：{e}"))?;
+    let mut file = std::fs::File::create(&part).map_err(|e| format!("写安装包失败：{e}"))?;
     // 上限兜底：Content-Length 可能缺失/撒谎，流式写入必须有硬上限，
     // 否则一个坏镜像（或错误页）能把系统盘写满。
     //
@@ -931,18 +941,27 @@ fn spawn_installer_with_retry(
     Err(format!(
         "重试 {} 次仍无法启动安装器：{}（安装包可能被杀毒软件或上一次安装进程占用）",
         INSTALL_SPAWN_TRIES,
-        last.map(|e| e.to_string()).unwrap_or_else(|| "未知错误".into())
+        last.map(|e| e.to_string())
+            .unwrap_or_else(|| "未知错误".into())
     ))
 }
 
 /// 静默安装：NSIS `/S` + `/R`（装完自动重启应用）。tauri 的 NSIS 模板在静默模式下
 /// 会先结束正在运行的旧进程，所以文件锁不构成问题；这里再兜一层——800ms 后主动退出。
-fn start_install<R: Runtime>(app: &AppHandle<R>, installer: &std::path::Path) -> Result<(), String> {
+fn start_install<R: Runtime>(
+    app: &AppHandle<R>,
+    installer: &std::path::Path,
+) -> Result<(), String> {
     let mut child = spawn_installer_with_retry(
         installer,
         std::time::Duration::from_millis(INSTALL_SPAWN_RETRY_DELAY_MS),
     )
-    .map_err(|e| format!("{e}（安装包路径：{}；也可以稍后在文件管理器里手动运行它）", installer.display()))?;
+    .map_err(|e| {
+        format!(
+            "{e}（安装包路径：{}；也可以稍后在文件管理器里手动运行它）",
+            installer.display()
+        )
+    })?;
     // 安装器（onInit 阶段）会结束本进程；万一没结束，这里主动退，把文件锁让出来。
     // 但先给安装器一个失败窗口：SmartScreen/杀软拦截或用户取消时它会很快退出——
     // 这时外壳必须留下来，否则用户既没更新，也没了正在用的窗口。
@@ -1019,9 +1038,7 @@ pub fn run_check<R: Runtime>(app: AppHandle<R>) {
     };
     let proxy = match validate_proxy(&proxy_raw) {
         Ok(p) => p,
-        Err(e) => {
-            return fail_or_keep_ready(&app, &previous, format!("更新代理配置无效：{e}"))
-        }
+        Err(e) => return fail_or_keep_ready(&app, &previous, format!("更新代理配置无效：{e}")),
     };
     let release = match fetch_latest_release(proxy.as_ref()) {
         Ok(r) => r,
@@ -1044,10 +1061,18 @@ pub fn run_check<R: Runtime>(app: AppHandle<R>) {
     // 两条「无法识别」先各自如实报告（比一句笼统的「没有更新」有用得多），
     // 真正的比较只走 `is_newer` 这一处——两处口径分叉正是这类版本判断最容易出的错。
     if parse_tag_version(&tag).is_none() {
-        return fail_or_keep_ready(&app, &previous, format!("线上版本号无法识别（tag：{tag}）。"));
+        return fail_or_keep_ready(
+            &app,
+            &previous,
+            format!("线上版本号无法识别（tag：{tag}）。"),
+        );
     }
     if parse_tag_version(current).is_none() {
-        return fail_or_keep_ready(&app, &previous, format!("当前版本号无法识别（{current}）。"));
+        return fail_or_keep_ready(
+            &app,
+            &previous,
+            format!("当前版本号无法识别（{current}）。"),
+        );
     }
     if !is_newer(&tag, current) {
         if let Some(prev) = &previous {
@@ -1260,7 +1285,10 @@ mod tests {
         let empty = json!({ "tag_name": "v0.2.0", "assets": [] });
         assert!(pick_installer_asset(&empty).is_err(), "没有资产要如实失败");
         let none = json!({ "tag_name": "v0.2.0" });
-        assert!(pick_installer_asset(&none).is_err(), "缺 assets 字段要如实失败");
+        assert!(
+            pick_installer_asset(&none).is_err(),
+            "缺 assets 字段要如实失败"
+        );
 
         // digest 字段存在但认不出（别的算法 / 非字符串 / 空串）：必须失败关闭，
         // 不得退化成「没有 digest」继续按体积放行。
@@ -1294,7 +1322,11 @@ mod tests {
         assert_eq!(phase::ERROR, "error");
 
         let idle = UpdateStatus::default();
-        assert_eq!(idle.current, current_version(), "当前版本必须来自 Cargo.toml");
+        assert_eq!(
+            idle.current,
+            current_version(),
+            "当前版本必须来自 Cargo.toml"
+        );
         assert!(!idle.is_running());
         let json = serde_json::to_value(&idle).expect("状态必须可序列化");
         assert_eq!(json["phase"], "idle");
@@ -1345,7 +1377,11 @@ mod tests {
         assert_eq!(out, body, "写出的字节必须与输入逐字节一致");
         assert!(seen.len() >= 3, "200 KiB / 64 KiB 块至少三次回调：{seen:?}");
         assert!(seen.windows(2).all(|w| w[0] < w[1]), "进度必须严格递增");
-        assert_eq!(seen.last().copied(), Some(body.len() as u64), "最后一次必须是完整大小");
+        assert_eq!(
+            seen.last().copied(),
+            Some(body.len() as u64),
+            "最后一次必须是完整大小"
+        );
         assert_eq!(totals[0], Some(body.len() as u64), "声明长度必须原样透传");
 
         // 超限：立即失败（不会先写满上限再报错），且错误信息带上限
@@ -1385,21 +1421,27 @@ mod tests {
     #[test]
     fn sha256_digest_is_parsed_strictly() {
         let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        assert_eq!(parse_sha256_digest(&format!("sha256:{hex64}")).as_deref(), Some(hex64));
+        assert_eq!(
+            parse_sha256_digest(&format!("sha256:{hex64}")).as_deref(),
+            Some(hex64)
+        );
         // 大写十六进制允许（GitHub 用小写，但别的地方可能大写），统一折成小写
         assert_eq!(
             parse_sha256_digest(&format!("sha256:{}", hex64.to_uppercase())).as_deref(),
             Some(hex64)
         );
-        assert_eq!(parse_sha256_digest(&format!(" sha256:{hex64} ")).as_deref(), Some(hex64));
+        assert_eq!(
+            parse_sha256_digest(&format!(" sha256:{hex64} ")).as_deref(),
+            Some(hex64)
+        );
 
         for bad in [
             "".to_string(),
-            hex64.to_string(),                                   // 缺算法前缀
-            format!("sha512:{hex64}"),                           // 别的算法
-            format!("sha256:{}", &hex64[..63]),                  // 少一位
-            format!("sha256:{hex64}0"),                          // 多一位
-            format!("sha256:{}", "g".repeat(64)),                // 非十六进制
+            hex64.to_string(),                    // 缺算法前缀
+            format!("sha512:{hex64}"),            // 别的算法
+            format!("sha256:{}", &hex64[..63]),   // 少一位
+            format!("sha256:{hex64}0"),           // 多一位
+            format!("sha256:{}", "g".repeat(64)), // 非十六进制
             "sha256:".to_string(),
         ] {
             assert_eq!(parse_sha256_digest(&bad), None, "必须拒绝：{bad}");
@@ -1478,7 +1520,9 @@ mod tests {
     fn endpoints_are_anchored_to_the_repo() {
         let code = code();
         assert!(
-            code.contains(&format!("pub const APP_REPO_SLUG: &str = \"{APP_REPO_SLUG}\";")),
+            code.contains(&format!(
+                "pub const APP_REPO_SLUG: &str = \"{APP_REPO_SLUG}\";"
+            )),
             "repo slug 常量必须在"
         );
         assert!(
@@ -1544,26 +1588,41 @@ mod tests {
             installer: file.display().to_string(),
             sha256: Some(digest.clone()),
         };
-        assert!(validate_ready_state(good.clone(), trusted).is_some(), "合法状态必须接受");
+        assert!(
+            validate_ready_state(good.clone(), trusted).is_some(),
+            "合法状态必须接受"
+        );
 
         let mut wrong_hash = good.clone();
         wrong_hash.sha256 = Some("0".repeat(64));
-        assert!(validate_ready_state(wrong_hash, trusted).is_none(), "哈希不符必须拒绝");
+        assert!(
+            validate_ready_state(wrong_hash, trusted).is_none(),
+            "哈希不符必须拒绝"
+        );
 
         let mut old_version = good.clone();
         old_version.version = "v0.0.1".into();
-        assert!(validate_ready_state(old_version, trusted).is_none(), "不比当前新必须拒绝");
+        assert!(
+            validate_ready_state(old_version, trusted).is_none(),
+            "不比当前新必须拒绝"
+        );
 
         let mut bad_name = good.clone();
         bad_name.installer = dir.join("payload.exe").display().to_string();
-        assert!(validate_ready_state(bad_name, trusted).is_none(), "文件名形态必须拒绝");
+        assert!(
+            validate_ready_state(bad_name, trusted).is_none(),
+            "文件名形态必须拒绝"
+        );
 
         let mut outside = good.clone();
         outside.installer = std::env::temp_dir()
             .join("outside-x64-setup.exe")
             .display()
             .to_string();
-        assert!(validate_ready_state(outside, trusted).is_none(), "越界路径必须拒绝");
+        assert!(
+            validate_ready_state(outside, trusted).is_none(),
+            "越界路径必须拒绝"
+        );
 
         // 没有 digest 的老 release：体积够即接受（与下载路径同一策略）
         let no_digest = ReadyStateFile {
@@ -1579,7 +1638,8 @@ mod tests {
     #[test]
     fn spawn_installer_retries_then_reports_clearly() {
         // 不存在的路径：每次 spawn 都失败 → 走满重试 → 错误信息带次数与原因
-        let missing = std::env::temp_dir().join(format!("fnos-no-installer-{}.exe", std::process::id()));
+        let missing =
+            std::env::temp_dir().join(format!("fnos-no-installer-{}.exe", std::process::id()));
         let err = spawn_installer_with_retry(&missing, std::time::Duration::ZERO).unwrap_err();
         assert!(err.contains("3 次"), "错误信息必须说明重试次数：{err}");
         assert!(err.contains("os error"), "错误信息必须带上底层原因：{err}");
@@ -1616,20 +1676,20 @@ mod tests {
             "公网 https 且剥尾斜杠"
         );
         for bad in [
-            "http://gh-proxy.example.com/",                    // 非 https
-            "https://user:pass@gh-proxy.example.com/",         // 带 userinfo
-            "https://localhost:8080/",                         // 本机
-            "https://127.0.0.1/",                              // 环回
+            "http://gh-proxy.example.com/",            // 非 https
+            "https://user:pass@gh-proxy.example.com/", // 带 userinfo
+            "https://localhost:8080/",                 // 本机
+            "https://127.0.0.1/",                      // 环回
             "https://::1/",
-            "https://192.168.1.5/",                            // 私有网段
+            "https://192.168.1.5/", // 私有网段
             "https://10.1.2.3/",
             "https://172.16.0.9/",
-            "https://100.64.0.1/",                             // CGNAT
-            "https://169.254.0.1/",                            // 链路本地
-            "https://[fd00::1]/",                              // ULA
-            "https://[::ffff:127.0.0.1]/",                     // IPv4-mapped 环回（旧判定漏网）
-            "https://[::ffff:c0a8:105]/",                      // IPv4-mapped 192.168.1.5
-            "https://foo.localhost/",                          // RFC 6761：*.localhost 全部是环回
+            "https://100.64.0.1/",         // CGNAT
+            "https://169.254.0.1/",        // 链路本地
+            "https://[fd00::1]/",          // ULA
+            "https://[::ffff:127.0.0.1]/", // IPv4-mapped 环回（旧判定漏网）
+            "https://[::ffff:c0a8:105]/",  // IPv4-mapped 192.168.1.5
+            "https://foo.localhost/",      // RFC 6761：*.localhost 全部是环回
             "not a url",
         ] {
             assert!(validate_mirror_prefix(bad).is_err(), "必须拒绝：{bad}");
@@ -1645,11 +1705,17 @@ mod tests {
         let no_mirror = resolve_download_url(&raw, "").unwrap();
         assert_eq!(no_mirror, raw, "未配镜像 = 原始地址直连");
         let mirrored = resolve_download_url(&raw, "https://gh-proxy.example.com/").unwrap();
-        assert!(mirrored.starts_with("https://gh-proxy.example.com/https://github.com/"),
-            "镜像形态 = 前缀 + 原始地址（实测 {mirrored}）");
+        assert!(
+            mirrored.starts_with("https://gh-proxy.example.com/https://github.com/"),
+            "镜像形态 = 前缀 + 原始地址（实测 {mirrored}）"
+        );
         // 原始地址本身仍要过 GitHub 钉死校验（镜像不得洗掉它）
         assert!(
-            resolve_download_url("https://evil.example.com/anything.exe", "https://gh-proxy.example.com/").is_err(),
+            resolve_download_url(
+                "https://evil.example.com/anything.exe",
+                "https://gh-proxy.example.com/"
+            )
+            .is_err(),
             "镜像不得绕过原始 URL 的 host/路径校验"
         );
     }
@@ -1700,7 +1766,10 @@ mod tests {
             "https://[fd12:3456::1]/",
             "https://[fc00::1]/",
         ] {
-            assert!(validate_mirror_prefix(bad).is_err(), "IPv6 保留段必须拒绝：{bad}");
+            assert!(
+                validate_mirror_prefix(bad).is_err(),
+                "IPv6 保留段必须拒绝：{bad}"
+            );
         }
     }
 }

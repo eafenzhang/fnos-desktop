@@ -49,8 +49,7 @@ pub fn install<R: Runtime>(app: AppHandle<R>) {
                 }
                 if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
                     let app_for_show = app.clone();
-                    let _ = app
-                        .run_on_main_thread(move || crate::tray::show_main(&app_for_show));
+                    let _ = app.run_on_main_thread(move || crate::tray::show_main(&app_for_show));
                 }
             }
         });

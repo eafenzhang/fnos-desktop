@@ -8,13 +8,13 @@
 
 use crate::base64;
 use crate::config::{self, Config};
+use crate::logfile::flog;
 use crate::paths;
 use crate::report;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::sync::OnceLock;
-use crate::logfile::flog;
 
 pub const SHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MODS_COMMIT: &str = "483c3e2e217faebc1be45b4e824865854a61e3dd";
@@ -916,8 +916,14 @@ mod tests {
         );
         assert!(wrapped.contains("return;"), "不匹配的文档必须提前返回");
         assert!(wrapped.contains(&payload), "闸门内必须原样保留完整载荷");
-        assert!(wrapped.trim_end().ends_with("})();"), "载荷必须包在函数作用域里");
-        assert!(wrap_origin_script(&[], &payload).is_empty(), "空 origin 列表不得生成脚本");
+        assert!(
+            wrapped.trim_end().ends_with("})();"),
+            "载荷必须包在函数作用域里"
+        );
+        assert!(
+            wrap_origin_script(&[], &payload).is_empty(),
+            "空 origin 列表不得生成脚本"
+        );
         assert!(
             wrap_origin_script(&origins, "").is_empty(),
             "空载荷不得生成脚本"
@@ -930,14 +936,19 @@ mod tests {
     fn late_injection_skips_documents_that_already_ran_the_payload() {
         let gated = wrap_origin_script(&["https://nas.example.com".to_string()], "PAYLOAD_BODY");
         let late = guard_late_script(&gated);
-        let guard_at = late.find("typeof window.__FNOS_SHELL__!=='undefined'").expect("幂等判据");
+        let guard_at = late
+            .find("typeof window.__FNOS_SHELL__!=='undefined'")
+            .expect("幂等判据");
         let gate_at = late.find("location.origin").expect("origin 闸门");
         let body_at = late.find("PAYLOAD_BODY").expect("载荷正文");
         assert!(
             guard_at < gate_at && gate_at < body_at,
             "顺序必须是 幂等判据 → origin 闸门 → 载荷"
         );
-        assert!(late.trim_end().ends_with("})();"), "补注入必须包在函数作用域里");
+        assert!(
+            late.trim_end().ends_with("})();"),
+            "补注入必须包在函数作用域里"
+        );
         assert!(guard_late_script("").is_empty(), "空脚本不得生成补注入");
     }
 
@@ -1027,7 +1038,10 @@ mod tests {
     #[test]
     fn keys_section_is_narrow_and_whitelisted() {
         let js = include_str!("../inject/keys.js");
-        assert!(js.contains("var KEY_TITLE_PREFIX = 'FNOSKEY:';"), "控制前缀必须是 FNOSKEY:");
+        assert!(
+            js.contains("var KEY_TITLE_PREFIX = 'FNOSKEY:';"),
+            "控制前缀必须是 FNOSKEY:"
+        );
         for act in ["'next'", "'prev'", "'close'", "'new'"] {
             assert!(js.contains(act), "白名单动作缺失：{act}");
         }
@@ -1039,9 +1053,15 @@ mod tests {
         assert!(js.contains("if (!e.ctrlKey || e.altKey || e.metaKey) return null;"));
         assert!(js.contains("e.repeat"), "长按不连发");
         // 不碰 DOM 内容、不开 IPC
-        assert!(!js.contains("innerHTML") && !js.contains("invoke("), "不写页面内容、不开 IPC");
+        assert!(
+            !js.contains("innerHTML") && !js.contains("invoke("),
+            "不写页面内容、不开 IPC"
+        );
         // 标题用完要还回去（否则标签标题会一直显示控制串）
-        assert!(js.contains("FNOSKEY:') !== 0") || js.contains("indexOf(KEY_TITLE_PREFIX)"), "控制标题要还原");
+        assert!(
+            js.contains("FNOSKEY:') !== 0") || js.contains("indexOf(KEY_TITLE_PREFIX)"),
+            "控制标题要还原"
+        );
     }
 
     /// T14c：桌面内窗口默认居中，且**只对新窗口动手一次**（不干预用户拖动）。
@@ -1104,7 +1124,9 @@ mod tests {
         let place_body = window(js, place, 500);
         assert!(
             place_body.find("attempt(el)").unwrap_or(usize::MAX)
-                < place_body.find("requestAnimationFrame").unwrap_or(usize::MAX),
+                < place_body
+                    .find("requestAnimationFrame")
+                    .unwrap_or(usize::MAX),
             "place 的第一件事必须是同步 attempt，重试只是补正"
         );
     }
@@ -1849,31 +1871,58 @@ mod tests {
         let base = Config::default();
         let fp = script_fingerprint(&base);
         assert!(!fp.is_empty(), "指纹必须可序列化（失败就退化成永不命中）");
-        assert_eq!(fp, script_fingerprint(&base.clone()), "同样的配置 → 同样的指纹");
+        assert_eq!(
+            fp,
+            script_fingerprint(&base.clone()),
+            "同样的配置 → 同样的指纹"
+        );
 
         // 每一个都真实改变脚本正文的键：改动必须让指纹变化
         let mutators: Vec<ConfigMutator> = vec![
-            ("injectEnabled", Box::new(|c: &mut Config| {
-                c.shell.inject_enabled = !c.shell.inject_enabled;
-            })),
-            ("dockAutoHide", Box::new(|c: &mut Config| {
-                c.shell.dock_auto_hide = !c.shell.dock_auto_hide;
-            })),
-            ("keepAliveMinutes", Box::new(|c: &mut Config| {
-                c.shell.keep_alive_minutes = 7;
-            })),
-            ("perfectIcon", Box::new(|c: &mut Config| {
-                c.mods.launchpad_icon_scale_enabled = true;
-            })),
-            ("wallpaper", Box::new(|c: &mut Config| {
-                c.local.login_wallpaper_file_name = Some("w-abc123.png".into());
-            })),
-            ("mods.brandColor", Box::new(|c: &mut Config| {
-                c.mods.brand_color = "#123456".into();
-            })),
-            ("mods.enabledOrigins", Box::new(|c: &mut Config| {
-                c.mods.enabled_origins.push("https://nas.example.com".into());
-            })),
+            (
+                "injectEnabled",
+                Box::new(|c: &mut Config| {
+                    c.shell.inject_enabled = !c.shell.inject_enabled;
+                }),
+            ),
+            (
+                "dockAutoHide",
+                Box::new(|c: &mut Config| {
+                    c.shell.dock_auto_hide = !c.shell.dock_auto_hide;
+                }),
+            ),
+            (
+                "keepAliveMinutes",
+                Box::new(|c: &mut Config| {
+                    c.shell.keep_alive_minutes = 7;
+                }),
+            ),
+            (
+                "perfectIcon",
+                Box::new(|c: &mut Config| {
+                    c.mods.launchpad_icon_scale_enabled = true;
+                }),
+            ),
+            (
+                "wallpaper",
+                Box::new(|c: &mut Config| {
+                    c.local.login_wallpaper_file_name = Some("w-abc123.png".into());
+                }),
+            ),
+            (
+                "mods.brandColor",
+                Box::new(|c: &mut Config| {
+                    c.mods.brand_color = "#123456".into();
+                }),
+            ),
+            (
+                "mods.enabledOrigins",
+                Box::new(|c: &mut Config| {
+                    c.mods
+                        .enabled_origins
+                        .push("https://nas.example.com".into());
+                }),
+            ),
         ];
         for (name, mutate) in mutators {
             let mut c = base.clone();

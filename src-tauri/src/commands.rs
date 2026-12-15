@@ -1,16 +1,19 @@
 //! IPC 契约（spec §8.3）与 Rust 侧内部操作。
 
+use crate::logfile::flog;
 use crate::{base64, config, config::Config, injector, paths, report, tray, MAIN_WINDOW};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::webview::{PageLoadEvent, WebviewBuilder};
 use tauri::window::WindowBuilder;
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Runtime, State, Webview, WebviewUrl, WebviewWindowBuilder};
-use crate::logfile::flog;
+use tauri::{
+    AppHandle, LogicalPosition, LogicalSize, Manager, Runtime, State, Webview, WebviewUrl,
+    WebviewWindowBuilder,
+};
 
 /// 设置窗 label（spec §7）：与 `capabilities/default.json` 的 `"windows": ["settings"]` 一致。
 pub const SETTINGS_WINDOW: &str = "settings";
@@ -43,7 +46,8 @@ const POPUP_RATE_MAX: usize = 5;
 const MAX_OPEN_POPUPS: usize = 8;
 
 /// 配置会话级只读时，所有写命令统一返回这句（设置页把它显示在 toast 里）。
-const CONFIG_READ_ONLY_MSG: &str = "本次启动的配置是只读的（config.json 读取失败或版本比本程序新）。\
+const CONFIG_READ_ONLY_MSG: &str =
+    "本次启动的配置是只读的（config.json 读取失败或版本比本程序新）。\
 为避免覆盖原文件，修改不会保存；请关闭程序后检查配置目录里的 config.json / .bak。";
 
 /// 内置错误页的资产名（相对 `tauri.conf.json` 的 `frontendDist` = `../ui/settings`）。
@@ -843,7 +847,9 @@ fn apply_to_page<R: Runtime>(app: &AppHandle<R>, cfg: &Config) {
                 // 只推给真正持有完整载荷的页面（main / 桌面根 / 授权页）。应用标签只有
                 // keys.js，第三方标签更不该拿到 mods/local；页面自己定义的
                 // `__FNOS_APPLY_CONFIG__` 不能成为配置外泄通道。
-                let Ok(url) = wv.url() else { continue; };
+                let Ok(url) = wv.url() else {
+                    continue;
+                };
                 if !should_receive_full_config(cfg, wv.label(), &url) {
                     continue;
                 }
@@ -1407,8 +1413,7 @@ fn recover_webview_after_failure<R: Runtime>(app: &AppHandle<R>, label: &str) {
 #[cfg(windows)]
 fn suspend_webview<R: Runtime>(app: &AppHandle<R>, label: &str) -> Result<(), String> {
     use webview2_com::{
-        Microsoft::Web::WebView2::Win32::ICoreWebView2_3,
-        TrySuspendCompletedHandler,
+        Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler,
     };
     use windows::core::Interface;
 
@@ -1580,10 +1585,7 @@ fn notify_titlebar<R: Runtime>(app: &AppHandle<R>, message: &str, tone: &str) {
     let Some(titlebar) = app.get_webview(TITLEBAR_WEBVIEW) else {
         return;
     };
-    let (Ok(text), Ok(kind)) = (
-        serde_json::to_string(message),
-        serde_json::to_string(tone),
-    ) else {
+    let (Ok(text), Ok(kind)) = (serde_json::to_string(message), serde_json::to_string(tone)) else {
         return;
     };
     let _ = titlebar.eval(format!(
@@ -1619,7 +1621,12 @@ pub fn open_tab_menu<R: Runtime>(
             .get_webview(&label)
             .and_then(|wv| wv.url().ok())
             .is_some();
-    let has_closed = !app.state::<AppState>().closed_tabs.lock().unwrap().is_empty();
+    let has_closed = !app
+        .state::<AppState>()
+        .closed_tabs
+        .lock()
+        .unwrap()
+        .is_empty();
     let flags = tab_menu_flags(has_label, label != MAIN_WINDOW, active, has_url, has_closed);
     let menu_item = |action: &str, text: &str, enabled: bool| {
         MenuItemBuilder::with_id(format!("{TAB_MENU_PREFIX}{action}:{label}"), text)
@@ -1966,9 +1973,7 @@ fn new_window_verdict<R: Runtime>(
             .filter(|label| label.starts_with("popup-"))
             .count();
         if open_popups >= MAX_OPEN_POPUPS {
-            flog!(
-                "[fnos] 原生弹窗已达上限（{MAX_OPEN_POPUPS}），拒绝新开：{url}"
-            );
+            flog!("[fnos] 原生弹窗已达上限（{MAX_OPEN_POPUPS}），拒绝新开：{url}");
             return tauri::webview::NewWindowResponse::Deny;
         }
         if popup_rate_limited(app) {
@@ -2077,7 +2082,11 @@ fn popup_rate_limited<R: Runtime>(app: &AppHandle<R>) -> bool {
 ///
 /// 其余（应用启动的 `window.open(url, '_blank')` / `target=_blank`）继续开标签页。
 fn wants_native_popup(url: &tauri::Url, features: &tauri::webview::NewWindowFeatures) -> bool {
-    wants_native_popup_parts(url, features.size().is_some(), features.position().is_some())
+    wants_native_popup_parts(
+        url,
+        features.size().is_some(),
+        features.position().is_some(),
+    )
 }
 
 /// [`wants_native_popup`] 的纯判定部分：不碰平台相关的 `NewWindowFeatures`，便于单测。
@@ -2223,19 +2232,20 @@ fn create_popup_window<R: Runtime>(
                 // 「主地址的 origin」，全新安装的机器上桌面的 `/signin` 弹窗补注入会被
                 // 它挡掉。
                 let gate_origins = allowed_origins.clone();
-                builder = builder
-                    .initialization_script(gated)
-                    .on_page_load(move |window, payload| {
-                        if payload.event() != PageLoadEvent::Finished {
-                            return;
-                        }
-                        if !origin_allowed_by_gate(&gate_origins, payload.url()) {
-                            return;
-                        }
-                        if let Err(e) = window.eval(&late) {
-                            flog!("[fnos] 弹窗补注入失败：{e}");
-                        }
-                    });
+                builder =
+                    builder
+                        .initialization_script(gated)
+                        .on_page_load(move |window, payload| {
+                            if payload.event() != PageLoadEvent::Finished {
+                                return;
+                            }
+                            if !origin_allowed_by_gate(&gate_origins, payload.url()) {
+                                return;
+                            }
+                            if let Err(e) = window.eval(&late) {
+                                flog!("[fnos] 弹窗补注入失败：{e}");
+                            }
+                        });
             }
         }
     }
@@ -2364,7 +2374,10 @@ fn init_script_for_tab<R: Runtime>(
 ///   keepalive / windowpos），第三方标签只拿标签快捷键；
 /// - 标签唯一（`tab-1`、`tab-2`…，进程内计数）；
 /// - 标题先取主机名第一段，之后跟随 `document.title`（[`handle_title`]）。
-pub async fn open_app_tab<R: Runtime>(app: &AppHandle<R>, url: tauri::Url) -> Result<String, String> {
+pub async fn open_app_tab<R: Runtime>(
+    app: &AppHandle<R>,
+    url: tauri::Url,
+) -> Result<String, String> {
     let window = app
         .get_window(MAIN_WINDOW)
         .ok_or_else(|| "主窗口未打开".to_string())?;
@@ -2402,7 +2415,10 @@ pub async fn open_app_tab<R: Runtime>(app: &AppHandle<R>, url: tauri::Url) -> Re
                 )
             }
         })
-        .unwrap_or((cfg.shell.window.w.max(1.0), (cfg.shell.window.h - TAB_STRIP_H).max(1.0)));
+        .unwrap_or((
+            cfg.shell.window.w.max(1.0),
+            (cfg.shell.window.h - TAB_STRIP_H).max(1.0),
+        ));
     // Windows 上 add_child 只能在异步上下文里调（同步命令 / 事件回调里会死锁）——
     // 本函数是 `async fn`，调用方（`new_window_verdict` 的转交任务 / `tab_new` 命令）
     // 都在异步运行时里。
@@ -2646,7 +2662,8 @@ pub async fn tab_switch<R: Runtime>(app: AppHandle<R>, label: String) -> Result<
         .tabs
         .lock()
         .unwrap()
-        .order.contains(&label);
+        .order
+        .contains(&label);
     if !exists {
         return Err(format!("标签页不存在：{label}"));
     }
@@ -2914,11 +2931,7 @@ fn close_tab_inner<R: Runtime>(
         state.suspended_tabs.lock().unwrap().remove(label);
         // T14e：同时清掉复用登记表里 value == 该标签的条目
         //（命中的失效条目在 verdict 里也会自愈清理，这里显式清避免残留）
-        state
-            .open_tabs
-            .lock()
-            .unwrap()
-            .retain(|_, l| l != label);
+        state.open_tabs.lock().unwrap().retain(|_, l| l != label);
         let activate = if tabs.active == label {
             // 优先左邻（浏览器语义），越界回第一个
             Some(tabs.order[pos.saturating_sub(1)].clone())
@@ -2966,8 +2979,7 @@ pub async fn reopen_closed_tab<R: Runtime>(app: &AppHandle<R>) -> Result<(), Str
         popped
     }
     .ok_or_else(|| "没有可恢复的标签页".to_string())?;
-    let url = tauri::Url::parse(&entry.url)
-        .map_err(|e| format!("关闭记录里的地址不可用：{e}"))?;
+    let url = tauri::Url::parse(&entry.url).map_err(|e| format!("关闭记录里的地址不可用：{e}"))?;
     match open_app_tab(app, url).await {
         Ok(label) => {
             if !entry.title.is_empty() {
@@ -2998,10 +3010,7 @@ pub async fn tab_reopen<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 
 /// 关闭除 `label` 与桌面标签以外的所有标签（标签右键菜单）。
 #[tauri::command]
-pub async fn tab_close_others<R: Runtime>(
-    app: AppHandle<R>,
-    label: String,
-) -> Result<(), String> {
+pub async fn tab_close_others<R: Runtime>(app: AppHandle<R>, label: String) -> Result<(), String> {
     let to_close: Vec<String> = {
         let state = app.state::<AppState>();
         let tabs = state.tabs.lock().unwrap();
@@ -3113,7 +3122,9 @@ fn taskbar_handles() -> Vec<isize> {
 #[cfg(windows)]
 fn set_windows_taskbar_visible(visible: bool) {
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOW,
+    };
 
     if visible {
         if !TASKBAR_HIDDEN_BY_SHELL.swap(false, Ordering::SeqCst) {
@@ -3323,10 +3334,7 @@ fn enter_fullscreen<R: Runtime>(
 }
 
 /// 退出全屏：停 watcher + 恢复普通布局 + 标题栏常显。
-fn exit_fullscreen<R: Runtime>(
-    app: &AppHandle<R>,
-    window: &tauri::Window<R>,
-) -> tauri::Result<()> {
+fn exit_fullscreen<R: Runtime>(app: &AppHandle<R>, window: &tauri::Window<R>) -> tauri::Result<()> {
     window.set_fullscreen(false)?;
     FULLSCREEN_STATE.store(false, Ordering::SeqCst);
     stop_fullscreen_watch();
@@ -3388,11 +3396,7 @@ fn exit_fullscreen_if_needed<R: Runtime>(app: &AppHandle<R>) {
 }
 
 /// 内容 Webview 的 bounds（全屏时从 y=0 铺满；普通态在 32px 标题栏之下）。
-fn content_rect(
-    size: tauri::PhysicalSize<u32>,
-    scale: f64,
-    fullscreen: bool,
-) -> tauri::Rect {
+fn content_rect(size: tauri::PhysicalSize<u32>, scale: f64, fullscreen: bool) -> tauri::Rect {
     let strip = (TAB_STRIP_H * scale) as i32;
     let (y, h) = if fullscreen {
         (0, size.height)
@@ -3443,10 +3447,7 @@ pub fn relayout_main_window<R: Runtime>(window: &tauri::Window<R>, size: tauri::
         if label == TITLEBAR_WEBVIEW {
             let bounds = tauri::Rect {
                 position: tauri::Position::Physical(tauri::PhysicalPosition::new(0, 0)),
-                size: tauri::Size::Physical(tauri::PhysicalSize::new(
-                    size.width,
-                    strip as u32,
-                )),
+                size: tauri::Size::Physical(tauri::PhysicalSize::new(size.width, strip as u32)),
             };
             let _ = wv.set_bounds(bounds);
         } else if label == active.as_str() {
@@ -3515,23 +3516,22 @@ fn build_error_window<R: Runtime>(
         LogicalSize::new(lw, TAB_STRIP_H),
     )?;
     let app_for_title = app.clone();
-    let error_webview =
-        WebviewBuilder::new(MAIN_WINDOW, WebviewUrl::App(ERROR_PAGE_ASSET.into()))
-            .on_document_title_changed(move |webview, title| {
-                handle_title(&webview, &title, &app_for_title);
-            })
-            .on_page_load(move |webview, payload_event| {
-                if payload_event.event() != PageLoadEvent::Finished {
-                    return;
-                }
-                flog!(
-                    "[fnos] 错误页已加载（地址 {}；本页不注册 mods 初始化脚本）",
-                    payload_event.url()
-                );
-                let _ = webview.eval(format!(
-                    "window.__FNOS_SET_ERROR__ && window.__FNOS_SET_ERROR__({payload});"
-                ));
-            });
+    let error_webview = WebviewBuilder::new(MAIN_WINDOW, WebviewUrl::App(ERROR_PAGE_ASSET.into()))
+        .on_document_title_changed(move |webview, title| {
+            handle_title(&webview, &title, &app_for_title);
+        })
+        .on_page_load(move |webview, payload_event| {
+            if payload_event.event() != PageLoadEvent::Finished {
+                return;
+            }
+            flog!(
+                "[fnos] 错误页已加载（地址 {}；本页不注册 mods 初始化脚本）",
+                payload_event.url()
+            );
+            let _ = webview.eval(format!(
+                "window.__FNOS_SET_ERROR__ && window.__FNOS_SET_ERROR__({payload});"
+            ));
+        });
     window.add_child(
         error_webview,
         LogicalPosition::new(0.0, TAB_STRIP_H),
@@ -3626,13 +3626,7 @@ pub fn handle_title<R: Runtime>(webview: &Webview<R>, title: &str, app: &AppHand
     if title == RETRY_TITLE {
         // 只有「主标签 + 当前显示的是内置错误页」才接受：错误页是一份本地资产，
         // 它没有任何 IPC 权限，只能用这条标题通道请求宿主重建。
-        let error_page = is_main
-            && app
-                .state::<AppState>()
-                .load
-                .lock()
-                .unwrap()
-                .error_page;
+        let error_page = is_main && app.state::<AppState>().load.lock().unwrap().error_page;
         if error_page {
             flog!("[fnos] 错误页请求立即重试");
             let app = app.clone();
@@ -3838,10 +3832,7 @@ fn handle_tab_key<R: Runtime>(app: &AppHandle<R>, action: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let last = app
-        .state::<AppState>()
-        .last_key_at
-        .load(Ordering::Relaxed);
+    let last = app.state::<AppState>().last_key_at.load(Ordering::Relaxed);
     if now.saturating_sub(last) < KEY_COOLDOWN_MS {
         return;
     }
@@ -4270,7 +4261,8 @@ fn renderer_working_set_mb() -> Option<u64> {
         PROCESS_MEMORY_COUNTERS_EX,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     /// 只统计这个可执行文件（WebView2 的宿主进程名，各版本稳定）。
@@ -4349,8 +4341,7 @@ fn renderer_working_set_mb() -> Option<u64> {
             continue;
         }
         // SAFETY：OpenProcess 失败返回空句柄，下面的分支直接跳过；成功时一定 CloseHandle。
-        let handle =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             continue;
         }
@@ -4358,7 +4349,12 @@ fn renderer_working_set_mb() -> Option<u64> {
         let mut name_buf = [0u16; 260];
         let mut name_len: u32 = name_buf.len() as u32;
         let named = unsafe {
-            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, name_buf.as_mut_ptr(), &mut name_len)
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+            )
         };
         let is_target = if named != 0 && name_len > 0 {
             let full = String::from_utf16_lossy(&name_buf[..name_len as usize]);
@@ -4427,7 +4423,10 @@ fn record_startup_timing(outcome: &str) {
         return;
     }
     match PROCESS_START.get() {
-        Some(start) => flog!("{}", startup_timing_message(start.elapsed().as_millis(), outcome)),
+        Some(start) => flog!(
+            "{}",
+            startup_timing_message(start.elapsed().as_millis(), outcome)
+        ),
         None => flog!("{STARTUP_TIMING_NO_START}"),
     }
 }
@@ -4593,9 +4592,7 @@ fn origin_looks_like_own_nas(cfg: &Config, url: &str) -> bool {
         return false;
     }
     let is_private = match parsed.host() {
-        Some(url::Host::Ipv4(v4)) => {
-            v4.is_private() || v4.is_loopback() || v4.is_link_local()
-        }
+        Some(url::Host::Ipv4(v4)) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
         Some(url::Host::Ipv6(v6)) => v6.is_loopback() || v6.is_unique_local(),
         Some(url::Host::Domain(d)) => {
             let d = d.to_ascii_lowercase();
@@ -5485,9 +5482,7 @@ pub fn request_app_items<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
         .map_err(|e| format!("请求页面汇报应用项失败：{e}"))?;
     // 运行期证据（与建窗加载日志同风格）：证明设置窗的请求真的**下发到了页面**。
     // 「页面有没有真的送出去」不在这里断言（宿主观测不到），见上面的注释。
-    flog!(
-        "[fnos] 已向主窗口页面下发重新汇报应用项的钩子调用（页面侧无钩子/无请求可发时不会送出）"
-    );
+    flog!("[fnos] 已向主窗口页面下发重新汇报应用项的钩子调用（页面侧无钩子/无请求可发时不会送出）");
     Ok(())
 }
 
@@ -5512,7 +5507,14 @@ fn connection_result_from_curl(
     stderr: &str,
     latency_ms: u64,
 ) -> ConnectionTestResult {
-    let detail = stderr.lines().next().unwrap_or("").trim().chars().take(200).collect::<String>();
+    let detail = stderr
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(200)
+        .collect::<String>();
     let fail = |stage: &'static str, message: String| ConnectionTestResult {
         ok: false,
         stage,
@@ -5523,12 +5525,16 @@ fn connection_result_from_curl(
     if code != 0 {
         return match code {
             6 => fail("dns", "DNS 解析失败（域名不存在或 DNS 不可用）".into()),
-            7 => fail("tcp", "TCP 连接失败（地址/端口不可达或被防火墙拦截）".into()),
+            7 => fail(
+                "tcp",
+                "TCP 连接失败（地址/端口不可达或被防火墙拦截）".into(),
+            ),
             28 => fail("timeout", "连接超时（网络不可达或服务无响应）".into()),
             35 => fail("tls", "TLS 握手失败（协议/证书与服务器不匹配）".into()),
             60 => fail(
                 "tls",
-                "证书校验失败（自签证书可在设置 → 通用开启「忽略 HTTPS 证书错误」，重启后重试）".into(),
+                "证书校验失败（自签证书可在设置 → 通用开启「忽略 HTTPS 证书错误」，重启后重试）"
+                    .into(),
             ),
             _ => fail(
                 "curl",
@@ -5641,7 +5647,10 @@ pub fn export_diagnostics<R: Runtime>(app: AppHandle<R>) -> Result<String, Strin
     text.push_str(&format!("inject_enabled: {}\n", cfg.shell.inject_enabled));
     text.push_str(&format!("close_to_tray: {}\n", cfg.shell.close_to_tray));
     text.push_str(&format!("dock_auto_hide: {}\n", cfg.shell.dock_auto_hide));
-    text.push_str(&format!("keepalive_minutes: {}\n", cfg.shell.keep_alive_minutes));
+    text.push_str(&format!(
+        "keepalive_minutes: {}\n",
+        cfg.shell.keep_alive_minutes
+    ));
     text.push_str(&format!("auto_start: {}\n", cfg.shell.auto_start));
     text.push_str(&format!("restore_tabs: {}\n", cfg.shell.restore_tabs));
     text.push_str(&format!(
@@ -5660,7 +5669,10 @@ pub fn export_diagnostics<R: Runtime>(app: AppHandle<R>) -> Result<String, Strin
         "update_mirror_configured: {}\n",
         !cfg.shell.update_mirror_prefix.trim().is_empty()
     ));
-    text.push_str(&format!("enabled_origins: {:?}\n", cfg.mods.enabled_origins));
+    text.push_str(&format!(
+        "enabled_origins: {:?}\n",
+        cfg.mods.enabled_origins
+    ));
     text.push_str("\n[load]\n");
     text.push_str(&format!("phase: {:?}\n", load.phase));
     text.push_str(&format!("error_page: {}\n", load.error_page));
@@ -5679,10 +5691,7 @@ pub fn export_diagnostics<R: Runtime>(app: AppHandle<R>) -> Result<String, Strin
         "latest: {}\n",
         update.latest.as_deref().unwrap_or("")
     ));
-    text.push_str(&format!(
-        "message: {}\n",
-        report::log_safe(&update.message)
-    ));
+    text.push_str(&format!("message: {}\n", report::log_safe(&update.message)));
     text.push_str("\n[app.log tail]\n");
     if let Ok(raw) = std::fs::read_to_string(&log_path) {
         let lines: Vec<&str> = raw.lines().collect();
@@ -5710,8 +5719,8 @@ pub async fn test_connection<R: Runtime>(
     app: AppHandle<R>,
     url: String,
 ) -> Result<ConnectionTestResult, String> {
-    let parsed = config::parse_web_url(&url)
-        .ok_or_else(|| "地址不是合法的 http(s) URL".to_string())?;
+    let parsed =
+        config::parse_web_url(&url).ok_or_else(|| "地址不是合法的 http(s) URL".to_string())?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("测试连接不接受带用户名密码的地址".into());
     }
@@ -5761,11 +5770,17 @@ pub fn remember_current_origin<R: Runtime>(app: AppHandle<R>) -> Result<String, 
     if !origin_looks_like_own_nas(&cfg, url.as_str())
         && !url.host_str().is_some_and(injector::is_fnos_family_host)
     {
-        return Err(format!("{origin} 不像 NAS 地址（只记住私网/本机/飞牛域名）"));
+        return Err(format!(
+            "{origin} 不像 NAS 地址（只记住私网/本机/飞牛域名）"
+        ));
     }
     // 写 nasUrl（走与设置页同一条 set_config 语义：normalize 会把它的 origin 并进白名单）
     // 只读保护与 set_config 一致：读失败 / schema 过新时整次会话不写盘。
-    if app.state::<AppState>().config_read_only.load(Ordering::SeqCst) {
+    if app
+        .state::<AppState>()
+        .config_read_only
+        .load(Ordering::SeqCst)
+    {
         return Err("配置只读（本次会话不写盘），无法记住地址".into());
     }
     let mut next = cfg.clone();
@@ -6016,7 +6031,10 @@ mod tests {
     fn byte_budget_is_char_safe_at_every_offset() {
         // 汉字 3 字节、破折号 3 字节、emoji 4 字节，长度故意不是 3/4 的整数倍。
         let src = "前缀：飞牛 fnOS 标签页——FNOSKEY 只认激活标签，后台标签不得代劳 🚀 尾巴";
-        assert!(src.len() > 90, "样本要够长，窗口右端才真的能落到多字节字符里");
+        assert!(
+            src.len() > 90,
+            "样本要够长，窗口右端才真的能落到多字节字符里"
+        );
         let mut checked = 0usize;
         for start in 0..=src.len() + 4 {
             // 起点退到边界后的位置：结果必须是从这里开始的前缀（否则就是跳字了）。
@@ -6047,7 +6065,11 @@ mod tests {
                 );
                 // 预算充足时必须取到整段（与原写法同覆盖）
                 if max_len >= src.len() - floor {
-                    assert_eq!(got, &src[floor..], "预算充足时必须取到整段（与原写法同覆盖）");
+                    assert_eq!(
+                        got,
+                        &src[floor..],
+                        "预算充足时必须取到整段（与原写法同覆盖）"
+                    );
                 }
                 checked += 1;
             }
@@ -6071,13 +6093,19 @@ mod tests {
             "LF 与 CRLF 必须取到同一段函数体"
         );
         assert_eq!(from_lf, body, "必须从签名行取到独占一行的 }}，含整个嵌套块");
-        assert!(from_crlf.ends_with("}\r\n"), "CRLF 文本的收尾必须带 \\r\\n 一起截到");
+        assert!(
+            from_crlf.ends_with("}\r\n"),
+            "CRLF 文本的收尾必须带 \\r\\n 一起截到"
+        );
         assert!(
             from_crlf.contains("if x > 0 {") && from_crlf.contains("    x + 1"),
             "CRLF 下也要覆盖嵌套块与收尾表达式"
         );
         assert!(!from_crlf.contains("fn next()"), "不能一路跨到下一个函数");
-        assert!(!from_crlf.contains("前置注释") && !from_crlf.contains("后置注释"), "不能多截注释");
+        assert!(
+            !from_crlf.contains("前置注释") && !from_crlf.contains("后置注释"),
+            "不能多截注释"
+        );
     }
 
     /// P0-3：标签页快捷键的邻居计算必须环绕，且单标签/异常态不做事。
@@ -6088,9 +6116,20 @@ mod tests {
             .map(|s| (*s).to_string())
             .collect();
         assert_eq!(neighbor_tab(&order, "main", true).as_deref(), Some("tab-1"));
-        assert_eq!(neighbor_tab(&order, "tab-2", true).as_deref(), Some("main"), "末尾下一个环绕回第一个");
-        assert_eq!(neighbor_tab(&order, "main", false).as_deref(), Some("tab-2"), "第一个上一个环绕到末尾");
-        assert_eq!(neighbor_tab(&order, "tab-1", false).as_deref(), Some("main"));
+        assert_eq!(
+            neighbor_tab(&order, "tab-2", true).as_deref(),
+            Some("main"),
+            "末尾下一个环绕回第一个"
+        );
+        assert_eq!(
+            neighbor_tab(&order, "main", false).as_deref(),
+            Some("tab-2"),
+            "第一个上一个环绕到末尾"
+        );
+        assert_eq!(
+            neighbor_tab(&order, "tab-1", false).as_deref(),
+            Some("main")
+        );
         // 只有一个标签：Ctrl+Tab 无事可做（返回 None 而不是切到自己）
         let single: Vec<String> = vec!["main".to_string()];
         assert_eq!(neighbor_tab(&single, "main", true), None);
@@ -6110,7 +6149,10 @@ mod tests {
         );
         let src = include_str!("commands.rs");
         let start = src.find("fn handle_tab_key").expect("处理器必须存在");
-        let end = src[start..].find("/// 循环取邻居标签").map(|i| start + i).unwrap_or(src.len());
+        let end = src[start..]
+            .find("/// 循环取邻居标签")
+            .map(|i| start + i)
+            .unwrap_or(src.len());
         let body = &src[start..end];
         assert!(
             body.contains(r#"matches!(action, "next" | "prev" | "close" | "new" | "reopen")"#),
@@ -6121,7 +6163,8 @@ mod tests {
             "Ctrl+Shift+T 必须接到恢复关闭标签的实现"
         );
         assert!(
-            body.contains("action == \"exit-fullscreen\"") && body.contains("exit_fullscreen_if_needed"),
+            body.contains("action == \"exit-fullscreen\"")
+                && body.contains("exit_fullscreen_if_needed"),
             "Esc 退出全屏必须走独立分支（不占标签快捷键冷却）"
         );
         assert!(
@@ -6160,7 +6203,9 @@ mod tests {
 
         // ③ 运行时 origin 闸门集合（设置页「为当前站点注入」写的就是它）
         let mut c = base.clone();
-        c.mods.enabled_origins.push("https://app.example.com".into());
+        c.mods
+            .enabled_origins
+            .push("https://app.example.com".into());
         assert!(payload_changed(&base, &c), "enabledOrigins 变了必须重建");
 
         // ④ 完美图标开关（决定 1 MiB 图标进不进载荷）
@@ -6269,7 +6314,9 @@ mod tests {
                 "shell.homeUrl" => c.shell.home_url = "https://nas.example.com/".into(),
                 "shell.nasUrl" => c.shell.nas_url = "https://ea121314.fnos.net/".into(),
                 "mods.enabledOrigins" => {
-                    c.mods.enabled_origins.push("https://app.example.com".into());
+                    c.mods
+                        .enabled_origins
+                        .push("https://app.example.com".into());
                 }
                 other => panic!("标了重建但 payload_changed 没有对应比较式：{other}"),
             }
@@ -6364,9 +6411,7 @@ mod tests {
         if old_shape {
             // 只看 `commit()` 里挂着这句提示的**条件块**：文件里别处还有
             // `path === 'shell.webviewProxy'`（代理格式预检），不能全文件计数。
-            let notice_at = js
-                .find("重启程序后生效")
-                .expect("旧形状必须有重启提示文案");
+            let notice_at = js.find("重启程序后生效").expect("旧形状必须有重启提示文案");
             let block_start = js[..notice_at]
                 .rfind("if (ok &&")
                 .expect("旧形状的重启提示必须挂在 commit() 的条件块里");
@@ -6420,11 +6465,10 @@ mod tests {
     /// 即时键。这样「即时」不是一个大筐：新增即时 shell 键必须显式说明走哪条路。
     #[test]
     fn immediate_shell_keys_are_pushed_or_host_side() {
-        let immediate_shell: Vec<&'static str> =
-            keys_of(crate::config::ApplyChannel::Immediate)
-                .into_iter()
-                .filter(|k| k.starts_with("shell."))
-                .collect();
+        let immediate_shell: Vec<&'static str> = keys_of(crate::config::ApplyChannel::Immediate)
+            .into_iter()
+            .filter(|k| k.starts_with("shell."))
+            .collect();
         let mut expect: Vec<&str> = PAGE_IMMEDIATE_SHELL_KEYS
             .iter()
             .chain(HOST_IMMEDIATE_SHELL_KEYS.iter())
@@ -6438,7 +6482,9 @@ mod tests {
 
         // `apply_to_page` 确实把这两个键作为 shell 段推给页面（源码锁：键名 + 取值）。
         let src = include_str!("commands.rs");
-        let start = src.find("fn apply_to_page").expect("apply_to_page 必须存在");
+        let start = src
+            .find("fn apply_to_page")
+            .expect("apply_to_page 必须存在");
         let end = src[start..]
             .find("/// 取初始化脚本（带缓存；P0-2）。")
             .map(|i| start + i)
@@ -6649,14 +6695,26 @@ mod tests {
         let origins = shell_origins(&fresh);
 
         // ① 域名族：FN Connect 的设备域名（含设备下的应用子域）
-        assert!(origin_allowed_by_gate(&origins, &url("https://ea121314.fnos.net/")));
+        assert!(origin_allowed_by_gate(
+            &origins,
+            &url("https://ea121314.fnos.net/")
+        ));
         assert!(origin_allowed_by_gate(
             &origins,
             &url("https://wechat-on-cloud-main.ea121314.fnos.net/")
         ));
-        assert!(origin_allowed_by_gate(&origins, &url("https://abc.5ddd.com/")));
-        assert!(origin_allowed_by_gate(&origins, &url("https://abc.fnnas.cn/")));
-        assert!(origin_allowed_by_gate(&origins, &url("https://abc.fynas.net/")));
+        assert!(origin_allowed_by_gate(
+            &origins,
+            &url("https://abc.5ddd.com/")
+        ));
+        assert!(origin_allowed_by_gate(
+            &origins,
+            &url("https://abc.fnnas.cn/")
+        ));
+        assert!(origin_allowed_by_gate(
+            &origins,
+            &url("https://abc.fynas.net/")
+        ));
         // ② 默认 homeUrl（官网门户）仍在清单里：主窗口第一站就是它
         assert!(origin_allowed_by_gate(&origins, &url("https://fnos.net/")));
         // 第三方一律不放行（闸门要挡的就是它们）
@@ -6667,7 +6725,10 @@ mod tests {
             "https://fnos.net.evil.com/",
             "http://127.0.0.1:8793/",
         ] {
-            assert!(!origin_allowed_by_gate(&origins, &url(bad)), "不得放行：{bad}");
+            assert!(
+                !origin_allowed_by_gate(&origins, &url(bad)),
+                "不得放行：{bad}"
+            );
         }
 
         // ③ 配置过的 origin：nasUrl 指向的局域网 / 自建地址（本机既有用户的形态）
@@ -6687,11 +6748,20 @@ mod tests {
         let mut whitelisted = fresh.clone();
         whitelisted.mods.enabled_origins = vec!["http://nas.local:8000".into()];
         let origins = shell_origins(&whitelisted);
-        assert!(origin_allowed_by_gate(&origins, &url("http://nas.local:8000/x")));
+        assert!(origin_allowed_by_gate(
+            &origins,
+            &url("http://nas.local:8000/x")
+        ));
 
         // 宿主侧「可信」判据走的是同一个函数：状态条、控制标题、配置推送与闸门同源
-        assert!(is_trusted_shell_url(&fresh, &url("https://ea121314.fnos.net/")));
-        assert!(!is_trusted_shell_url(&fresh, &url("https://github.com/login")));
+        assert!(is_trusted_shell_url(
+            &fresh,
+            &url("https://ea121314.fnos.net/")
+        ));
+        assert!(!is_trusted_shell_url(
+            &fresh,
+            &url("https://github.com/login")
+        ));
     }
 
     /// 「官网根域」与「WebUI 子域」是两种状态：前者按设计不注入，后者才可能是 WebUI。
@@ -7059,7 +7129,11 @@ mod tests {
             ("tab_suspend", "allow-tab-suspend", false),
             ("open_tab_menu", "allow-open-tab-menu", false),
             ("open_settings_window", "allow-open-settings-window", false),
-            ("remember_current_origin", "allow-remember-current-origin", false),
+            (
+                "remember_current_origin",
+                "allow-remember-current-origin",
+                false,
+            ),
             ("set_fullscreen", "allow-set-fullscreen", false),
         ] {
             let sig = if is_async {
@@ -7405,7 +7479,9 @@ mod tests {
             gate_body.contains("if (!force && !perfectIconConfigured()) return false;"),
             "「已配置」门只在自动路径生效（force = 设置窗明确来要）"
         );
-        let hook = shim.find("W.__FNOS_REQUEST_APP_ITEMS__ = function").expect("钩子存在");
+        let hook = shim
+            .find("W.__FNOS_REQUEST_APP_ITEMS__ = function")
+            .expect("钩子存在");
         let hook_body = byte_budget(shim, hook, 320);
         assert!(
             hook_body.contains("askForAppItemsNow(true)"),
@@ -7427,7 +7503,10 @@ mod tests {
         // （它就在同一份源码里），于是区间变成「测试内部的一小段」，断言永远为真。
         // 用函数定义的头 + 到下一个顶层 `}` 的区间来锁真正的判据（见 [`source_fn`]：
         // 按整行取，LF / CRLF 检出都成立）。
-        let predicate = source_fn(src, "fn payload_changed(prev: &Config, next: &Config) -> bool {");
+        let predicate = source_fn(
+            src,
+            "fn payload_changed(prev: &Config, next: &Config) -> bool {",
+        );
         assert!(
             predicate.contains("next.shell.inject_enabled"),
             "取到的区间必须真的是判据函数体（锚点失效会让这条断言变成空转）：{predicate}"
@@ -7437,12 +7516,16 @@ mod tests {
             "dockAutoHide 必须走免刷新通道，不得进 payload_changed 判据：{predicate}"
         );
         // 判据必须被两条入口**共用**（这正是 P1-8 的修复点：reset 曾经少比两项）
-        let set_cfg = src.find("pub fn set_config<R: Runtime>").expect("set_config 必须存在");
+        let set_cfg = src
+            .find("pub fn set_config<R: Runtime>")
+            .expect("set_config 必须存在");
         assert!(
             src[set_cfg..].contains("payload_changed(&prev, &next)"),
             "set_config 必须调用共用的 payload_changed"
         );
-        let reset = src.find("pub fn reset_config<R: Runtime>").expect("reset_config 必须存在");
+        let reset = src
+            .find("pub fn reset_config<R: Runtime>")
+            .expect("reset_config 必须存在");
         assert!(
             src[reset..].contains("payload_changed(&prev, &cfg)"),
             "reset_config 必须调用**同一个** payload_changed（否则「恢复默认」不重建窗口）"
@@ -7469,16 +7552,28 @@ mod tests {
     fn window_open_reuses_existing_tab_for_same_page() {
         let a = tauri::Url::parse("https://ea121314.fnos.net/relay?ts=111").unwrap();
         let b = tauri::Url::parse("https://ea121314.fnos.net/relay?ts=222&x=3").unwrap();
-        assert_eq!(page_key(&a), page_key(&b), "query 不同的同一页面必须同键（中继循环去重靠它）");
+        assert_eq!(
+            page_key(&a),
+            page_key(&b),
+            "query 不同的同一页面必须同键（中继循环去重靠它）"
+        );
         let other = tauri::Url::parse("https://ea121314.fnos.net/desktop").unwrap();
-        assert_ne!(page_key(&a), page_key(&other), "不同 path 是不同页面，不得合并");
+        assert_ne!(
+            page_key(&a),
+            page_key(&other),
+            "不同 path 是不同页面，不得合并"
+        );
         let frag = tauri::Url::parse("https://ea121314.fnos.net/relay#s2").unwrap();
         assert_eq!(page_key(&a), page_key(&frag), "fragment 不参与比对");
         // 末尾斜杠只是重定向写法差异：`/app` 与 `/app/` 必须复用同一个标签。
         let slash = tauri::Url::parse("https://ea121314.fnos.net/relay/").unwrap();
         assert_eq!(page_key(&a), page_key(&slash), "末尾斜杠不得造成重复标签");
         let root = tauri::Url::parse("https://ea121314.fnos.net/").unwrap();
-        assert_eq!(page_key(&root), "https://ea121314.fnos.net", "根路径也统一去掉末尾斜杠");
+        assert_eq!(
+            page_key(&root),
+            "https://ea121314.fnos.net",
+            "根路径也统一去掉末尾斜杠"
+        );
 
         let src = include_str!("commands.rs");
         let code_end = src.find("#[cfg(test)]").expect("测试模块存在");
@@ -7521,7 +7616,9 @@ mod tests {
         // 空白处：只有「重新打开关闭的标签页」可用
         let blank = tab_menu_flags(false, false, false, false, true);
         assert!(blank.reopen, "有关闭历史时，空白处也能恢复");
-        assert!(!blank.reload && !blank.copy && !blank.suspend && !blank.close && !blank.close_others);
+        assert!(
+            !blank.reload && !blank.copy && !blank.suspend && !blank.close && !blank.close_others
+        );
         // 当前激活的普通标签：可重载/复制/关其它，但不能休眠自己
         let active = tab_menu_flags(true, true, true, true, false);
         assert!(active.reload && active.copy && active.close && active.close_others);
@@ -7540,17 +7637,17 @@ mod tests {
             parse_tab_menu_id("tabmenu:close:tab-3"),
             Some(("close", "tab-3"))
         );
-        assert_eq!(
-            parse_tab_menu_id("tabmenu:reopen:"),
-            Some(("reopen", ""))
-        );
+        assert_eq!(parse_tab_menu_id("tabmenu:reopen:"), Some(("reopen", "")));
         assert_eq!(parse_tab_menu_id("close:tab-3"), None);
         assert_eq!(parse_tab_menu_id("tabmenu:"), None);
         assert_eq!(parse_tab_menu_id("tabmenu::x"), None);
 
         // 原生菜单存在的原因（32px 的 titlebar 会裁掉 HTML 下拉菜单）
         let js = include_str!("../../ui/settings/titlebar.js");
-        assert!(js.contains("invoke('open_tab_menu'"), "右键必须调用宿主原生菜单");
+        assert!(
+            js.contains("invoke('open_tab_menu'"),
+            "右键必须调用宿主原生菜单"
+        );
         let html = include_str!("../../ui/settings/titlebar.html");
         assert!(
             !html.contains("tab-menu"),
@@ -7614,10 +7711,18 @@ mod tests {
             "哨兵值防御与 tray::apply_window_geom（tray.rs 里的第三处）一致：-32000 是最小化窗口的坐标"
         );
         // 位置块必须在 build_main_window_with 之内（函数序：主窗口在前、错误页在后）
-        let main_at = src.find("fn build_main_window_with").expect("主窗口构建函数存在");
-        let first_pos = src.find("builder = builder.position(x, y);").expect("位置块存在");
+        let main_at = src
+            .find("fn build_main_window_with")
+            .expect("主窗口构建函数存在");
+        let first_pos = src
+            .find("builder = builder.position(x, y);")
+            .expect("位置块存在");
         assert!(
-            main_at < first_pos && first_pos < src.find("fn build_error_window").expect("错误页构建函数存在"),
+            main_at < first_pos
+                && first_pos
+                    < src
+                        .find("fn build_error_window")
+                        .expect("错误页构建函数存在"),
             "第一条位置块必须落在主窗口构建函数内"
         );
     }
@@ -7630,7 +7735,10 @@ mod tests {
         let primary = r(0, 0, 1920, 1080);
         // 屏内 / 左侧副屏（负坐标）→ 不动
         assert!(rect_has_visible_overlap(r(100, 100, 800, 600), primary));
-        assert!(rect_has_visible_overlap(r(-1500, 100, 800, 600), r(-1920, 0, 1920, 1080)));
+        assert!(rect_has_visible_overlap(
+            r(-1500, 100, 800, 600),
+            r(-1920, 0, 1920, 1080)
+        ));
         // 只剩 10px 露在屏幕边缘：不算「找得到」
         assert!(!rect_has_visible_overlap(r(1910, 100, 800, 600), primary));
         // 完全在屏幕外（副屏已拔掉）
@@ -7654,12 +7762,15 @@ mod tests {
         let src = include_str!("commands.rs");
         let code_end = src.find("#[cfg(test)]").expect("测试模块存在");
         let code = &src[..code_end];
-        assert!(code.contains("add_ProcessFailed") && code.contains("recover_webview_after_failure"));
+        assert!(
+            code.contains("add_ProcessFailed") && code.contains("recover_webview_after_failure")
+        );
         assert!(code.contains("TrySuspend") && code.contains("Resume()"));
         assert!(code.contains("pub fn tab_suspend<R: Runtime>"));
         let main_rs = include_str!("main.rs");
         assert!(
-            main_rs.contains("hotkey::install") && main_rs.contains("cfg.shell.global_hotkey_enabled")
+            main_rs.contains("hotkey::install")
+                && main_rs.contains("cfg.shell.global_hotkey_enabled")
         );
         let hotkey = include_str!("hotkey.rs");
         assert!(hotkey.contains("RegisterHotKey") && hotkey.contains("WM_HOTKEY"));
@@ -7709,7 +7820,10 @@ mod tests {
         let r = connection_result_from_curl(0, "200", "", 123);
         assert!(r.ok && r.stage == "http" && r.status == Some(200));
         let r = connection_result_from_curl(0, "401", "", 123);
-        assert!(r.ok && r.status == Some(401), "401 代表服务可达，测试本身算成功");
+        assert!(
+            r.ok && r.status == Some(401),
+            "401 代表服务可达，测试本身算成功"
+        );
         let r = connection_result_from_curl(0, "000", "", 1);
         assert!(!r.ok && r.stage == "http");
     }
@@ -7720,11 +7834,15 @@ mod tests {
         assert_eq!(validate_webview_proxy("").unwrap(), None);
         assert_eq!(validate_webview_proxy("  ").unwrap(), None);
         assert_eq!(
-            validate_webview_proxy("http://127.0.0.1:7890").unwrap().as_deref(),
+            validate_webview_proxy("http://127.0.0.1:7890")
+                .unwrap()
+                .as_deref(),
             Some("http://127.0.0.1:7890")
         );
         assert_eq!(
-            validate_webview_proxy("socks5://localhost:1080/").unwrap().as_deref(),
+            validate_webview_proxy("socks5://localhost:1080/")
+                .unwrap()
+                .as_deref(),
             Some("socks5://localhost:1080")
         );
         for bad in [
@@ -7773,9 +7891,18 @@ mod tests {
         assert_eq!(out[0], "https://a.example/x?y=1");
         assert!(out.contains(&"https://a.example/x?y=2".to_string()));
         assert!(out.contains(&"http://b.example/".to_string()));
-        assert!(!out.iter().any(|u| u.contains("ftp:")), "非 http(s) 必须丢弃");
-        assert!(!out.iter().any(|u| u.contains("javascript:")), "脚本地址必须丢弃");
-        assert!(!out.iter().any(|u| u.contains("pass@")), "带凭据的地址不得写盘");
+        assert!(
+            !out.iter().any(|u| u.contains("ftp:")),
+            "非 http(s) 必须丢弃"
+        );
+        assert!(
+            !out.iter().any(|u| u.contains("javascript:")),
+            "脚本地址必须丢弃"
+        );
+        assert!(
+            !out.iter().any(|u| u.contains("pass@")),
+            "带凭据的地址不得写盘"
+        );
         assert!(out.len() <= MAX_SESSION_TABS, "会话数量必须受限");
     }
 
@@ -7802,10 +7929,22 @@ mod tests {
     #[test]
     fn closed_tab_history_is_sanitized() {
         let mut raw = vec![
-            ClosedTab { url: "https://app.example/x".into(), title: "App".into() },
-            ClosedTab { url: "ftp://bad/".into(), title: "ftp".into() },
-            ClosedTab { url: "https://user:pass@app.example/".into(), title: "cred".into() },
-            ClosedTab { url: "https://app.example/y".into(), title: "t".repeat(500) },
+            ClosedTab {
+                url: "https://app.example/x".into(),
+                title: "App".into(),
+            },
+            ClosedTab {
+                url: "ftp://bad/".into(),
+                title: "ftp".into(),
+            },
+            ClosedTab {
+                url: "https://user:pass@app.example/".into(),
+                title: "cred".into(),
+            },
+            ClosedTab {
+                url: "https://app.example/y".into(),
+                title: "t".repeat(500),
+            },
         ];
         raw.extend((0..20).map(|i| ClosedTab {
             url: format!("https://n{i}.example/"),
@@ -7816,7 +7955,9 @@ mod tests {
         assert_eq!(out[1].url, "https://app.example/y");
         assert_eq!(out[1].title.chars().count(), 200, "标题必须截断");
         assert!(out.len() <= MAX_CLOSED_TABS);
-        assert!(!out.iter().any(|t| t.url.contains("ftp:") || t.url.contains("pass@")));
+        assert!(!out
+            .iter()
+            .any(|t| t.url.contains("ftp:") || t.url.contains("pass@")));
     }
 
     /// 受信 origin / 完整配置推送范围：主页面、桌面根与授权页；应用页和第三方不拿。
@@ -7833,10 +7974,7 @@ mod tests {
             &cfg,
             &page("https://nas.example.com/seek")
         ));
-        assert!(!is_trusted_shell_url(
-            &cfg,
-            &page("https://example.com/")
-        ));
+        assert!(!is_trusted_shell_url(&cfg, &page("https://example.com/")));
         assert!(should_receive_full_config(
             &cfg,
             MAIN_WINDOW,
@@ -7940,7 +8078,9 @@ mod tests {
     fn new_window_requests_become_tabs_or_popups() {
         let src = include_str!("commands.rs");
         let verdict = &src[src.find("fn new_window_verdict").expect("裁定函数必须存在")
-            ..src.find("pub async fn open_app_tab").expect("标签页创建函数必须存在")];
+            ..src
+                .find("pub async fn open_app_tab")
+                .expect("标签页创建函数必须存在")];
         assert!(
             verdict.contains("\"http\" | \"https\" | \"about\""),
             "只允许 http(s)/about 开新窗口（file/data/javascript 一律拒绝）"
@@ -7950,7 +8090,8 @@ mod tests {
             "标签页路径必须显式 Deny 原生新窗口（标签页由异步任务创建）"
         );
         assert!(
-            verdict.contains("NewWindowResponse::Create") && verdict.contains("create_popup_window"),
+            verdict.contains("NewWindowResponse::Create")
+                && verdict.contains("create_popup_window"),
             "弹窗路径必须走 Create（about:blank / 登录弹窗要求真实 opener 语义）"
         );
         assert!(
@@ -7962,8 +8103,12 @@ mod tests {
             "标签页请求必须转交给异步任务创建"
         );
         // 弹窗创建：窗口特征（含 WebView2 环境共享）+ 标题跟随 + 同源注入
-        let popup = &src[src.find("fn create_popup_window").expect("弹窗创建函数必须存在")
-            ..src.find("/// 为一个 `window.open` 请求").expect("标签页创建函数的文档必须紧随其后")];
+        let popup = &src[src
+            .find("fn create_popup_window")
+            .expect("弹窗创建函数必须存在")
+            ..src
+                .find("/// 为一个 `window.open` 请求")
+                .expect("标签页创建函数的文档必须紧随其后")];
         assert!(
             popup.contains(".window_features(features)"),
             "弹窗必须带上 NewWindowFeatures（Windows 上靠它共享 WebView2 环境，否则 SetNewWindow 不成立）"
@@ -8001,8 +8146,12 @@ mod tests {
             "标签页 Webview 都要挂这条裁定（tab_webview_builder 统一组装）"
         );
         // open_app_tab：铺在标签栏以下、激活、复用 tab_webview_builder 与注入载荷
-        let open_at = src.find("pub async fn open_app_tab").expect("开标签页函数必须存在");
-        let end = src.find("/// 激活一个标签页").expect("激活函数必须紧随其后");
+        let open_at = src
+            .find("pub async fn open_app_tab")
+            .expect("开标签页函数必须存在");
+        let end = src
+            .find("/// 激活一个标签页")
+            .expect("激活函数必须紧随其后");
         let body = &src[open_at..end];
         assert!(
             body.contains("TAB_STRIP_H") && body.contains("LogicalPosition::new(0.0, TAB_STRIP_H)"),
@@ -8044,7 +8193,10 @@ mod tests {
                 "缺少标签页命令：{cmd}"
             );
             let build = include_str!("../build.rs");
-            assert!(build.contains(&format!("\"{cmd}\"")), "build.rs 命令清单缺少：{cmd}");
+            assert!(
+                build.contains(&format!("\"{cmd}\"")),
+                "build.rs 命令清单缺少：{cmd}"
+            );
         }
         // 全屏命令（同步命令，不是 async）+ 命令清单 + 页面/标题栏联动
         assert!(
@@ -8077,7 +8229,8 @@ mod tests {
             "全屏联动必须调用 dock.js 的隐藏口并回推标题栏状态"
         );
         assert!(
-            src.contains("set_windows_taskbar_visible(!on)") && src.contains("pub fn restore_taskbar"),
+            src.contains("set_windows_taskbar_visible(!on)")
+                && src.contains("pub fn restore_taskbar"),
             "全屏必须隐藏 Windows 任务栏，并提供退出/销毁时的还原口"
         );
         assert!(
@@ -8093,14 +8246,18 @@ mod tests {
             "关闭实现必须拒绝关闭 fnOS 主页标签"
         );
         assert!(
-            src.contains("pub async fn tab_close<R: Runtime>") && src.contains("close_tab_inner(&app, &label, true)"),
+            src.contains("pub async fn tab_close<R: Runtime>")
+                && src.contains("close_tab_inner(&app, &label, true)"),
             "tab_close 必须委托给 close_tab_inner 并记录恢复历史"
         );
         // 标签条授权只给 titlebar；各标签页承载的第三方页面没有任何授权。
         // 修复轮 3（用户要求「标签页合并到标题栏」）：右上 ─ □ × 在一行式栏内，
         // 窗口控制权限回到标签条（系统默认观感的自绘按钮）。
         let cap = include_str!("../capabilities/titlebar.json");
-        assert!(cap.contains("\"titlebar\""), "能力必须只授 titlebar Webview");
+        assert!(
+            cap.contains("\"titlebar\""),
+            "能力必须只授 titlebar Webview"
+        );
         for perm in [
             "core:window:allow-start-dragging",
             "core:window:allow-minimize",
@@ -8184,7 +8341,8 @@ mod tests {
         // 修复轮 7（用户报「标题栏下面的线条」）：窗口背景 = 标题栏色——
         // 两条建窗路径（主窗 + 错误页窗）都要设，webview 缝才不会露出白线
         assert_eq!(
-            code.matches("background_color(tauri::window::Color").count(),
+            code.matches("background_color(tauri::window::Color")
+                .count(),
             2,
             "主窗口与错误页窗口都必须设标题栏同色背景"
         );
@@ -8248,8 +8406,14 @@ mod tests {
     fn popup_injection_is_limited_to_the_fnos_origin() {
         let url = |s: &str| s.parse::<tauri::Url>().expect("测试 URL 合法");
         let main = url("https://ea121314.fnos.net/");
-        assert!(same_origin(&main, &url("https://ea121314.fnos.net/signin?client_id=x")));
-        assert!(same_origin(&url("https://x.fnos.net/a"), &url("https://x.fnos.net/b?q=1")));
+        assert!(same_origin(
+            &main,
+            &url("https://ea121314.fnos.net/signin?client_id=x")
+        ));
+        assert!(same_origin(
+            &url("https://x.fnos.net/a"),
+            &url("https://x.fnos.net/b?q=1")
+        ));
         assert!(!same_origin(&main, &url("https://github.com/login")));
         assert!(!same_origin(&main, &url("http://ea121314.fnos.net/")));
         assert!(!same_origin(&main, &url("https://ea121314.fnos.net:8443/")));
@@ -8290,7 +8454,10 @@ mod tests {
     fn popup_rate_limit_slides_and_caps() {
         let mut recent = Vec::new();
         for t in [1_000u64, 1_100, 1_200, 1_300, 1_400] {
-            assert!(!popup_rate_exceeded(&mut recent, t), "窗口内前 5 次必须放行：{t}");
+            assert!(
+                !popup_rate_exceeded(&mut recent, t),
+                "窗口内前 5 次必须放行：{t}"
+            );
         }
         assert!(popup_rate_exceeded(&mut recent, 1_500), "第 6 次必须拒绝");
         assert_eq!(recent.len(), POPUP_RATE_MAX, "被拒绝的请求不入队");
@@ -8307,7 +8474,10 @@ mod tests {
     #[test]
     fn title_and_resource_limits_are_guarded() {
         let src = include_str!("commands.rs");
-        assert!(src.contains("if !changed {"), "标题未变必须直接返回（不写日志、不推标签条）");
+        assert!(
+            src.contains("if !changed {"),
+            "标题未变必须直接返回（不写日志、不推标签条）"
+        );
         assert!(src.contains("MAX_OPEN_TABS"), "必须有标签页上限");
         assert!(src.contains("popup_rate_limited"), "必须有弹窗限速");
         let key_at = src
@@ -8350,8 +8520,10 @@ mod tests {
     fn pt2_window_interactive_timing_is_separate_from_page_timing() {
         let src = include_str!("commands.rs");
         // 两条读数各自的日志前缀都在
-        for needle in ["[fnos] 启动耗时 {ms} ms（{outcome}）",
-                       "[fnos] 窗口可点耗时 {} ms（标题栏页面加载完成）"] {
+        for needle in [
+            "[fnos] 启动耗时 {ms} ms（{outcome}）",
+            "[fnos] 窗口可点耗时 {} ms（标题栏页面加载完成）",
+        ] {
             assert!(src.contains(needle), "缺一条启动读数：{needle}");
         }
         // 标题栏那条必须挂在自己的 on_page_load 上，且判 Finished（Started 每次都来）
@@ -8359,7 +8531,9 @@ mod tests {
             .find("WebviewUrl::App(\"titlebar.html\".into())")
             .expect("标题栏构造必须存在");
         let tail = &src[tb..];
-        let hook_end = tail.find("window.add_child").expect("标题栏必须被 add_child");
+        let hook_end = tail
+            .find("window.add_child")
+            .expect("标题栏必须被 add_child");
         let hook = &tail[..hook_end];
         assert!(
             hook.contains("on_page_load"),
@@ -8402,7 +8576,9 @@ mod tests {
         );
         // 计时必须包住 activate_tab（点击到可见的那一段），不能只量命令解析：
         // 两条的相对顺序就是这条断言的全部含义。
-        let t_start = src.find("let started = std::time::Instant::now();").unwrap();
+        let t_start = src
+            .find("let started = std::time::Instant::now();")
+            .unwrap();
         let t_act = src.find("    activate_tab(&app, &label);").unwrap();
         let t_log = src.find("started.elapsed().as_millis()").unwrap();
         assert!(
@@ -8410,7 +8586,10 @@ mod tests {
             "计时区间必须是 start → activate_tab → 日志 这个顺序"
         );
         // 休眠：前后两行都要在，且都写 working set（配对才能算下降比例）
-        let before_line = concat!("[fnos] 标签休眠前：{label}", "（WebView2 进程 working set {}）");
+        let before_line = concat!(
+            "[fnos] 标签休眠前：{label}",
+            "（WebView2 进程 working set {}）"
+        );
         let after_line = concat!("[fnos] 标签已休眠：{}", "（WebView2 进程 working set {}）");
         assert_eq!(
             src.matches(before_line).count(),
@@ -8441,8 +8620,9 @@ mod tests {
         // 「定义还在、调用被删」是最容易发生的退化（变异测试确认过：
         // 只检查 contains("belongs_to_us") 时，删掉调用点仍然绿）。
         let call = "belongs_to_us(pid, own_pid)";
-        let call_at = f.find(call).expect(
-            "内存统计必须真的调用 belongs_to_us（只定义不调用 = 过滤失效）");
+        let call_at = f
+            .find(call)
+            .expect("内存统计必须真的调用 belongs_to_us（只定义不调用 = 过滤失效）");
         assert!(
             f[call_at..].contains("continue"),
             "调用 belongs_to_us 之后必须 continue 跳过，否则过滤形同虚设"
@@ -8462,7 +8642,6 @@ mod tests {
             "追父链必须有深度上限（父链异常时会死循环）"
         );
     }
-
 
     /// n 次取中位数（微秒）。
     fn median_micros_cmd(n: usize, mut f: impl FnMut() -> usize) -> f64 {
@@ -8517,7 +8696,10 @@ mod tests {
                 crate::injector::wrap_origin_script(&other, &script),
                 "{name}: origins 变了必须重算"
             );
-            assert_ne!(&*first, &*third, "{name}: 多放行一个 origin，闸门脚本必须不同");
+            assert_ne!(
+                &*first, &*third,
+                "{name}: 多放行一个 origin，闸门脚本必须不同"
+            );
             assert!(
                 !std::sync::Arc::ptr_eq(&first, &third),
                 "{name}: 键变了必须换一份新 Arc（不能复用旧值）"
@@ -8539,8 +8721,7 @@ mod tests {
                 let raw = script.clone();
                 crate::injector::wrap_origin_script(&origins, &raw).len()
             });
-            let after =
-                median_micros_cmd(n, || wrap_cached(&slot, &fp, &origins, &script).len());
+            let after = median_micros_cmd(n, || wrap_cached(&slot, &fp, &origins, &script).len());
             println!(
                 "PERF wrap_cache[{name}] bytes={} before_us={before:.1} after_us={after:.1} \
                  saved_us={:.1}",
@@ -8616,18 +8797,24 @@ mod inject_hint_tests {
     fn inject_hint_is_pushed_before_the_generation_gate() {
         let src = include_str!("commands.rs");
         // 内联取函数体（`source_fn` 在另一个 test mod 里，这里用不上）。
-        let start = src.find("pub fn on_page_event").expect("on_page_event 必须存在");
+        let start = src
+            .find("pub fn on_page_event")
+            .expect("on_page_event 必须存在");
         // 从签名起找第一个顶格 `}`（函数结束）
         let mut f = &src[start..];
-        if let Some(end) = f.find("
+        if let Some(end) = f.find(
+            "
 }
-") {
+",
+        ) {
             f = &f[..end];
         }
-        let hint = f.find("push_inject_hint(app, url)").expect(
-            "on_page_event 必须调用 push_inject_hint（否则徽标永不出现）");
-        let gate = f.find("load.generation != generation").expect(
-            "世代闸门必须存在（重建/自动重试的竞态保护）");
+        let hint = f
+            .find("push_inject_hint(app, url)")
+            .expect("on_page_event 必须调用 push_inject_hint（否则徽标永不出现）");
+        let gate = f
+            .find("load.generation != generation")
+            .expect("世代闸门必须存在（重建/自动重试的竞态保护）");
         assert!(
             hint < gate,
             "push_inject_hint 必须在世代闸门**之前**：页内导航不走 begin_load，             放在闸门后会因 phase != Loading 直接 return，徽标永不出现"
@@ -8769,16 +8956,22 @@ mod remember_origin_tests {
         // 不是字符串存在：`if false { … }` 里字符串还在，但复查已经不生效。
         // （变异测试确认过：只查 contains 时把条件改成 `if false` 仍然绿。）
         let body_start = src[start..].find('{').expect("函数体") + start;
-        let body_end = src[body_start..].find("
+        let body_end = src[body_start..]
+            .find(
+                "
 }
-").expect("函数结束") + body_start;
+",
+            )
+            .expect("函数结束")
+            + body_start;
         let body = &src[body_start..body_end];
 
         // ① 私网复查必须以「取反 + return Err」的形式生效：`if !origin_looks_like_own_nas`
         // 复查之后**紧跟**拒绝：从 check_at 往后找 return Err（前面还有 get_webview 那处，
         // 取全文第一个会误判）。
-        let check_at = body.find("if !origin_looks_like_own_nas").expect(
-            "命令内部必须用 `if !origin_looks_like_own_nas(…)` 真复查");
+        let check_at = body
+            .find("if !origin_looks_like_own_nas")
+            .expect("命令内部必须用 `if !origin_looks_like_own_nas(…)` 真复查");
         let after = &body[check_at..];
         assert!(
             after.contains("return Err"),
@@ -8789,12 +8982,13 @@ mod remember_origin_tests {
         //
         // **比对前先去掉全部空白**：`cargo fmt` 会把
         // `.state::<AppState>().config_read_only.load(…)` 折成四行，逐字搜
-        // `config_read_only.load` 就再也搜不到。2026-12-15 开 fmt 门禁时本用例
-        // 真红过一次——代码行为没变，只是断言行式的假设太脆。去掉空白后
+        // `config_read_only.load` 就再也搜不到——本用例在 2026-12-15 加 fmt 门禁时
+        // 真红过一次（代码行为没变，只是断言行式的假设太脆）。去掉空白后
         // `return Err` 也随之紧凑成 `returnErr`，比对串一并写紧凑形态。
         let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-        let ro = compact.find("config_read_only.load").expect(
-            "命令必须检查 config_read_only（整次会话只读的降级链）");
+        let ro = compact
+            .find("config_read_only.load")
+            .expect("命令必须检查 config_read_only（整次会话只读的降级链）");
         let ro_err = compact[ro..]
             .find("returnErr")
             .map(|i| i + ro)
@@ -8928,7 +9122,7 @@ mod auto_suspend_tests {
         let threshold = 5 * 60_000; // 5 分钟
         let map = active_map(&[
             ("tab-1", now - 6 * 60_000), // 闲置 6 分钟 → 该睡
-            ("tab-2", now - 60_000), // 闲置 1 分钟 → 不睡
+            ("tab-2", now - 60_000),     // 闲置 1 分钟 → 不睡
             ("tab-3", now - 6 * 60_000), // 闲置够久但正被看 → 不睡
         ]);
 
@@ -8964,8 +9158,7 @@ mod auto_suspend_tests {
         //    关键：闲置时长必须过阈值，否则「未超阈值」那条会顺带把它挡掉，
         //    变成删掉 suspended 检查测试也不红（变异测试抓过这个测试设计缺陷）。
         let map2 = active_map(&[("tab-8", now - 60 * 60_000)]); // 闲置 1 小时
-        let susp2: std::collections::HashSet<String> =
-            ["tab-8".to_string()].into_iter().collect();
+        let susp2: std::collections::HashSet<String> = ["tab-8".to_string()].into_iter().collect();
         assert!(
             !should_auto_suspend("tab-8", "tab-3", &susp2, &map2, now, threshold),
             "已休眠的标签即使闲置很久也不得重复处理（幂等）"
@@ -9007,8 +9200,13 @@ mod auto_suspend_tests {
     #[test]
     fn sweep_reuses_tab_suspend_instead_of_reimplementing_guards() {
         let src = include_str!("commands.rs");
-        let f = src.find("pub fn auto_suspend_sweep").expect("sweep 必须存在");
-        let end = src[f..].find("\n/// 单个标签是否该被自动休眠").map(|i| f + i).unwrap_or(src.len());
+        let f = src
+            .find("pub fn auto_suspend_sweep")
+            .expect("sweep 必须存在");
+        let end = src[f..]
+            .find("\n/// 单个标签是否该被自动休眠")
+            .map(|i| f + i)
+            .unwrap_or(src.len());
         let body = &src[f..end];
         assert!(
             body.contains("tab_suspend(app.clone(), label.clone())"),
@@ -9040,7 +9238,8 @@ mod profile_isolation_tests {
         c.normalize();
         let got = &c.shell.nas_profiles[0].profile_dir;
         assert!(
-            got.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'),
+            got.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'),
             "净华后只允许 [A-Za-z0-9_-]，实为 {got:?}"
         );
         assert!(!got.contains(".."), "不得保留 ..（路径穿越）");
@@ -9085,8 +9284,10 @@ mod profile_isolation_tests {
             profile_dir: "nas-1".into(),
         }];
         let dir = active_profile_data_dir(&c).expect("应命中地址簿条目");
-        assert!(dir.ends_with(std::path::Path::new("profiles").join("nas-1")),
-            "目录必须是 <config>/profiles/nas-1，实为 {dir:?}");
+        assert!(
+            dir.ends_with(std::path::Path::new("profiles").join("nas-1")),
+            "目录必须是 <config>/profiles/nas-1，实为 {dir:?}"
+        );
     }
 
     /// 命中条目但 `profileDir` 为空串 → 仍用默认目录。

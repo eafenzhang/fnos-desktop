@@ -171,8 +171,8 @@ pub fn apply_window_geom<R: Runtime>(w: &tauri::Window<R>, cfg: &Config) {
 #[cfg(windows)]
 pub fn register_fallback<R: Runtime>(app: &AppHandle<R>) -> Result<(), u32> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, LoadIconW, RegisterClassW,
-        WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, IDI_APPLICATION, WM_USER,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, LoadIconW, RegisterClassW, IDI_APPLICATION,
+        WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     // Shell_NotifyIcon 相关类型在 windows-sys 的 Win32_UI_Shell，需要 feature。
     // 这个项目没有开该 feature，所以这里用**手写绑定**（结构体布局与 Win32 头文件一致，
@@ -203,7 +203,8 @@ pub fn register_fallback<R: Runtime>(app: &AppHandle<R>) -> Result<(), u32> {
     const NIF_ICON: u32 = 2;
     const NIF_TIP: u32 = 4;
 
-    let hinstance = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) };
+    let hinstance =
+        unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) };
     let class_name: Vec<u16> = "fnos_tray_fallback\0".encode_utf16().collect();
     let wc = WNDCLASSW {
         lpfnWndProc: Some(DefWindowProcW),
@@ -218,7 +219,10 @@ pub fn register_fallback<R: Runtime>(app: &AppHandle<R>) -> Result<(), u32> {
             class_name.as_ptr(),
             std::ptr::null(),
             WS_POPUP,
-            0, 0, 0, 0,
+            0,
+            0,
+            0,
+            0,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinstance as _,
@@ -327,8 +331,6 @@ fn verify_shell<R: Runtime>(app: &AppHandle<R>) {
 #[cfg(not(windows))]
 fn verify_shell<R: Runtime>(_app: &AppHandle<R>) {}
 
-
-
 /// 本进程的完整性级别标签（Low / Medium / High / System / 未知）。
 ///
 /// 只用于**诊断日志**：托盘注册失败时把「本进程是什么级别」写出来，
@@ -353,7 +355,15 @@ fn process_integrity_label() -> &'static str {
         return "未知";
     }
     let mut needed: u32 = 0;
-    unsafe { GetTokenInformation(token, TokenIntegrityLevel, std::ptr::null_mut(), 0, &mut needed) };
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
     if needed == 0 {
         unsafe { CloseHandle(token) };
         return "未知";
@@ -427,7 +437,8 @@ mod tests {
         // 设置页那条通路必须存在（否则「移进设置页」就成了单纯删除）
         let settings_rs = include_str!("commands.rs");
         assert!(
-            settings_rs.contains("pub fn start_update_check") && settings_rs.contains("pub fn get_update_state"),
+            settings_rs.contains("pub fn start_update_check")
+                && settings_rs.contains("pub fn get_update_state"),
             "设置页的更新命令（start_update_check / get_update_state）必须存在"
         );
     }
@@ -449,6 +460,9 @@ mod tests {
             code.contains("show_main(tray.app_handle())"),
             "单击必须显示/前置主窗口"
         );
-        assert!(code.contains("show_menu_on_left_click(false)"), "右键菜单语义不变");
+        assert!(
+            code.contains("show_menu_on_left_click(false)"),
+            "右键菜单语义不变"
+        );
     }
 }
