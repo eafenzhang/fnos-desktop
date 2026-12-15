@@ -168,6 +168,7 @@ cargo tauri build --bundles nsis   # 产物 target\release\bundle\nsis\fnOS_<版
 cd ..
 
 npm test                    # 前端契约测试（shim / bootstrap / dock / windowpos / 设置窗 / 上报通道）
+node tools/check-licenses.mjs   # 依赖许可证门禁（逐个判定依赖的许可证表达式，需 cargo）
 ```
 
 **改了 `ui/` 之后不需要手动 touch**：`build.rs` 已对 `../ui/settings` 整棵树发了

@@ -7,8 +7,7 @@
 #
 # 为什么测试要进 CI：Rust 单测与前端契约测试都会拦住发版（含大量「源码级锁」，锁的是
 # 跨语言常量、授权面、注入段序这类**编译期看不出来**的不变式）。
-# 数字**不写死在这里**——随每次改动增长，以 `cargo test` / `npm test` 实测为准
-# （2026-12-15 实测：Rust 207 passed + 1 ignored，前端 247 passed）。
+# 数字**不写死在这里**——随每次改动增长，以 `cargo test` / `npm test` 实测为准。
 # 此前它们只在本地跑，
 # 发版靠 `git tag && git push` 直接出包——测试红了也照样发。测试 job 失败会直接拦住
 # 后面的 build job（`needs: test`），发版流程因此有了一道真正的门。
@@ -76,6 +75,13 @@ jobs:
       - name: Rust format check (rustfmt)
         working-directory: src-tauri
         run: cargo fmt --all --check
+
+      # 许可证门禁：逐个判定依赖的许可证表达式（OR = 可选其一，AND = 必须都满足）。
+      # 本仓的合规立场是“可自由分发”：一旦某个依赖只剩 GPL/AGPL/SSPL/商用受限可走，
+      # 发出去就是带着别人许可义务发二进制——而这种事只会在发版那天才被发现。
+      # 用的是零依赖的 `tools/check-licenses.mjs`（不是 cargo-deny：跑测试不装额外工具）。
+      - name: Dependency license gate
+        run: node tools/check-licenses.mjs
 
   build:
     needs: test
