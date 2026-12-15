@@ -8785,12 +8785,23 @@ mod remember_origin_tests {
             "复查之后必须真的拒绝（return Err），否则等于没验"
         );
 
-        // ② 只读保护必须「先判断、后拒绝、再写盘」——三段顺序都在函数体里
-        let ro = body.find("config_read_only.load").expect(
+        // ② 只读保护必须「先判断、后拒绝、再写盘」——三段顺序都在函数体里。
+        //
+        // **比对前先去掉全部空白**：`cargo fmt` 会把
+        // `.state::<AppState>().config_read_only.load(…)` 折成四行，逐字搜
+        // `config_read_only.load` 就再也搜不到。2026-12-15 开 fmt 门禁时本用例
+        // 真红过一次——代码行为没变，只是断言行式的假设太脆。去掉空白后
+        // `return Err` 也随之紧凑成 `returnErr`，比对串一并写紧凑形态。
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let ro = compact.find("config_read_only.load").expect(
             "命令必须检查 config_read_only（整次会话只读的降级链）");
-        let ro_err = body[ro..].find("return Err").map(|i| i + ro).expect(
-            "检查只读后必须拒绝，不能只是读一下标志");
-        let save = body.find(".save(&Config::config_path())").expect("必须写盘");
+        let ro_err = compact[ro..]
+            .find("returnErr")
+            .map(|i| i + ro)
+            .expect("检查只读后必须拒绝，不能只是读一下标志");
+        let save = compact
+            .find(".save(&Config::config_path())")
+            .expect("必须写盘");
         assert!(
             ro < ro_err && ro_err < save,
             "顺序必须是：判只读 → 拒绝 → 写盘（实为 ro={ro} err={ro_err} save={save}）"
