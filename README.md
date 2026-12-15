@@ -274,6 +274,13 @@ node tools/check-licenses.mjs   # 依赖许可证门禁（逐个判定依赖的�
   `%LOCALAPPDATA%\fnOS`）即恢复。自查：`icacls <目录>` 看有没有
   `Mandatory Label\Low Mandatory Level`；也可用 `fnos-desktop.exe --tray-only`
   单独测托盘（退出码 0=可用 / 4=不可用）。
+- **自检开关 `--selftest`**：不开窗口就能跑的四条判据——载荷装配（必备段齐全 /
+  不泄漏 `homeUrl`/`nasUrl` / 自定义代码确实进了载荷）、注入闸门判定表（飞牛域名族放行、
+  仿冒域名与未配置 origin 拒绝）、配置往返与 `normalize` 幂等、自定义代码上限边界。
+  `--selftest list` 列全表，`--selftest all` 全跑；退出码 **0=通过 / 4=失败 /
+  5=用例不存在或需要真机**。release 版没有控制台，结论看 `app.log`。
+  「真导航」类三条（注入生效 / 第三方站不注入 / 飞牛域名族真页面放行）**尚未实现**，
+  它们需要 WebView2 与本地 HTTP 夹具，现状记在 `src-tauri/src/selftest.rs` 的模块头。
 
 ## 合规
 

@@ -13,6 +13,9 @@ mod injector;
 mod logfile;
 mod paths;
 mod report;
+/// `--selftest`：不开窗口的可自检用例（载荷装配 / 注入闸门 / 配置往返 / 上限判据）。
+/// 在 tauri 初始化**之前**跑完退出，因此不需要 WebView2、也不会碰用户的配置与窗口。
+mod selftest;
 mod tray;
 /// 启动失败的**用户可见**提示（原生 MessageBox）：release 无控制台，闪退要有话说。
 mod ui_error;
@@ -35,6 +38,18 @@ fn main() {
     // 登录自启（`autostart.rs` 写的 Run 值）带 `--minimized`；用户也可在设置里选
     // 「启动时最小化」。窗口照常建、页面照常加载，但不显示——托盘是唯一入口。
     let launch_args: Vec<String> = std::env::args().collect();
+
+    // ── 诊断入口：`--selftest [list|<case>|all]`。
+    //
+    // 必须在 `tauri::Builder` 之前：这些用例是纯判据（载荷装配 / 闸门 / 配置往返），
+    // 不需要 WebView2，也就不该让「注入是否生效」的结论被「WebView2 起不来」挡住——
+    // 那正是 `--tray-only` 存在的理由，这里同理。第二实例插件也不会介入（还没建 app）。
+    //
+    // release 没有控制台（R9），结论同时经 `flog!` 落盘到 `config_dir()/app.log`。
+    if selftest::requested(&launch_args) {
+        let code = selftest::run(selftest::requested_name(&launch_args).as_deref());
+        std::process::exit(code);
+    }
 
     // 证书 / 页面代理必须作为**进程级** WebView2 参数，在任何 Webview 创建之前设置：
     // 逐 Webview 传会让 WebView2 环境选项不一致而启动失败（实测 HRESULT 0x8007139F）。

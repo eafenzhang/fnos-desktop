@@ -2295,7 +2295,7 @@ fn is_desktop_or_auth_page(desktop: &tauri::Url, url: &tauri::Url) -> bool {
 ///
 /// 光有这份清单**不够**：全新安装时 nasUrl 为空，FN Connect 的设备域名不可能出现在配置里，
 /// 所以放行判据还要加上飞牛域名族——见 [`origin_allowed_by_gate`]。
-fn shell_origins(cfg: &Config) -> Vec<String> {
+pub(crate) fn shell_origins(cfg: &Config) -> Vec<String> {
     let mut out = Vec::new();
     let mut add = |url: &tauri::Url| {
         let origin = url.origin().ascii_serialization();
@@ -2323,7 +2323,7 @@ fn shell_origins(cfg: &Config) -> Vec<String> {
 /// 两处必须一致：宿主认定「可信」的页面，正是闸门放行的那批文档。分叉会造出两种最难查的
 /// 状态——「注入真的生效了、状态条却说是未检测到」与「状态条说已识别、页面却是原生样式」
 /// （后者正是用户报的「换了台电脑装完注入不生效」）。
-fn origin_allowed_by_gate(origins: &[String], url: &tauri::Url) -> bool {
+pub(crate) fn origin_allowed_by_gate(origins: &[String], url: &tauri::Url) -> bool {
     if origins
         .iter()
         .any(|allowed| allowed == &url.origin().ascii_serialization())
