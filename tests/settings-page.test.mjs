@@ -1291,3 +1291,50 @@ test('账号：saveNasProfiles 走 set_config，不新增 IPC', () => {
   assert.ok(body.includes('adoptConfig'),
     '必须采纳 set_config 的返回值（显示值 = 生效值）');
 });
+
+test('自定义代码上限：UTF-8 字节数（不是 length）、边界精确、页面真的自查', () => {
+  // 「字节」不是「字符」：上限由 Rust 的 `str::len()`（UTF-8 字节）判，
+  // 若前端用 String.length 自查，中文写多时会出现「页面放行、宿主拒绝」。
+  assert.equal(page.utf8ByteLength('abc'), 3);
+  assert.equal(page.utf8ByteLength('汉'), 3);
+  assert.equal(page.utf8ByteLength('🚀'), 4);
+  assert.equal(page.utf8ByteLength(''), 0);
+  assert.equal(page.utf8ByteLength(null), 0);
+  assert.equal(page.utf8ByteLength(undefined), 0);
+  // 这条防的是「两者等价」的错误前提：'汉汉' 的 length 是 2，字节数是 6。
+  assert.equal('汉汉'.length, 2);
+  assert.equal(page.utf8ByteLength('汉汉'), 6);
+
+  // 边界：恰好等于上限通过（与 Rust 的 `len() > MAX` 同义），多 1 字节才拒绝
+  assert.equal(page.customCodeTooLarge('x'.repeat(1024), 1024), false);
+  assert.equal(page.customCodeTooLarge('x'.repeat(1025), 1024), true);
+  assert.equal(page.customCodeTooLarge('汉'.repeat(400), 1024), true, '中文按 3 字节算（1200 > 1024）');
+  // 宿主没下发上限（老版本 / 未取到配置）时一律放行：真正的收口是 Rust 的 set_config
+  assert.equal(page.customCodeTooLarge('x'.repeat(9999), 0), false);
+  assert.equal(page.customCodeTooLarge('x'.repeat(9999), undefined), false);
+  assert.equal(page.customCodeTooLarge('x'.repeat(9999), ''), false);
+
+  // 只有这两个键查上限，别的 textarea（没有 key）不受影响
+  assert.deepEqual(page.CUSTOM_CODE_PATHS, ['local.customCssCode', 'local.customJsCode']);
+  assert.equal(page.isCustomCodePath('local.customCssCode'), true);
+  assert.equal(page.isCustomCodePath('local.customJsCode'), true);
+  assert.equal(page.isCustomCodePath('local.loginWallpaperFileName'), false);
+  assert.equal(page.isCustomCodePath(''), false);
+
+  // 纯函数再对，页面不调用也不生效：提交前必须自查，且上限必须来自宿主下发值
+  assert.ok(PAGE.includes('customCodeTooLarge(value, maxCode)'), '提交前必须自查上限');
+  assert.ok(PAGE.includes('meta.maxCustomCodeBytes'), '上限必须读宿主 meta，不得在页面里写死');
+
+  // 跨语言锁：Rust 侧的常量与唯一收口点
+  const rustConfig = read('../src-tauri/src/config.rs');
+  const rustCommands = read('../src-tauri/src/commands.rs');
+  assert.ok(
+    rustConfig.includes('pub const MAX_CUSTOM_CODE_BYTES: usize = 256 * 1024;'),
+    'Rust 上限常量（页面与宿主的唯一来源）'
+  );
+  assert.ok(rustConfig.includes('pub fn oversized_custom_code'), '超限判据必须是纯函数（可单测）');
+  assert.ok(
+    rustCommands.includes('config::oversized_custom_code(&next)'),
+    'set_config 必须在写盘前调用同一个判据'
+  );
+});

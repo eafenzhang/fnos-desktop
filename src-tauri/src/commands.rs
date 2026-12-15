@@ -558,6 +558,10 @@ pub struct Meta {
     /// base64 才收到宿主拒绝）；数值的唯一来源仍是 `config::MAX_WALLPAPER_BYTES`，
     /// 这里只做转发，设置页不得再复制一份数值。
     pub max_wallpaper_bytes: usize,
+    /// 自定义 CSS / JS **单键**的字节上限。与 `max_wallpaper_bytes` 同一套用法：唯一来源是
+    /// `config::MAX_CUSTOM_CODE_BYTES`，设置页在读入 textarea 之后、`set_config` 之前
+    /// 先自查一遍，不必等宿主拒绝（几百 KB 的文本传一趟 IPC 再回来很浪费）。
+    pub max_custom_code_bytes: usize,
     /// 本次启动是否全新安装（`config.json` 原本不存在）。设置页据此展示首次引导层；
     /// 是否已经引导过由 `local-store.json` 的 `onboardingDone` 决定。
     pub first_run: bool,
@@ -668,6 +672,7 @@ fn config_view(
             notice_path: compliance.notice.clone(),
             recovered_from_backup,
             max_wallpaper_bytes: config::MAX_WALLPAPER_BYTES,
+            max_custom_code_bytes: config::MAX_CUSTOM_CODE_BYTES,
             first_run,
         },
     }
@@ -701,6 +706,17 @@ pub fn set_config<R: Runtime>(
         merge(&mut merged, patch);
         let mut next: Config = serde_json::from_value(merged).map_err(|e| e.to_string())?;
         next.normalize();
+        // 自定义 CSS / JS 的单键上限：**在落盘与下发之前就拒绝**，而不是截断后当成
+        // “已保存”（截断会切出语法残缺的代码，比报错难查得多）。
+        // 检查点放在 `normalize()` 之后：合并后的最终值才是要生效的值。
+        if let Some((key, bytes)) = config::oversized_custom_code(&next) {
+            return Err(format!(
+                "{key} 超过上限：{bytes} 字节 > {} 字节（{} KiB）。请精简后再保存；\
+                 未做任何修改，原配置保持不变。",
+                config::MAX_CUSTOM_CODE_BYTES,
+                config::MAX_CUSTOM_CODE_BYTES / 1024
+            ));
+        }
         // gap (a)：**只有**「会改变初始化载荷内容」的键需要重建主窗口（换载荷 / 换地址），
         // 其余字段一律经 `__FNOS_APPLY_CONFIG__` 免刷新生效。
         // 判定放在 `normalize()` 之后：非法 `homeUrl` 被夹成默认值时若与旧值相同，
@@ -6640,6 +6656,7 @@ mod tests {
             notice_path: r"C:\app\fnos-mods\NOTICE".into(),
             recovered_from_backup: false,
             max_wallpaper_bytes: config::MAX_WALLPAPER_BYTES,
+            max_custom_code_bytes: config::MAX_CUSTOM_CODE_BYTES,
             first_run: false,
         };
         let json = serde_json::to_value(&meta).expect("Meta 必须可序列化");
@@ -6654,6 +6671,11 @@ mod tests {
             "设置页的壁纸预检读这个字段（数值唯一来源仍是 config.rs）"
         );
         assert_eq!(json["firstRun"], serde_json::json!(false));
+        assert_eq!(
+            json["maxCustomCodeBytes"],
+            serde_json::json!(config::MAX_CUSTOM_CODE_BYTES),
+            "设置页的自定义 CSS/JS 预检读这个字段（数值唯一来源仍是 config.rs）"
+        );
         assert!(json.get("license_path").is_none(), "键名必须是 camelCase");
     }
 
@@ -7543,6 +7565,31 @@ mod tests {
         assert!(
             !apply_body.contains("\"homeUrl\"") && !apply_body.contains("\"nasUrl\""),
             "免刷新通道同样不得把宿主私有的 homeUrl/nasUrl 发给页面"
+        );
+    }
+
+    /// 自定义 CSS / JS 的单键上限必须**在写盘前**生效：拒绝，而不是静默截断后
+    /// 当成“已保存”（截断会切出语法残缺的代码，比报错难查得多）。
+    ///
+    /// 锁的是调用点的**顺序**：判上限 → 拒 → 写盘。只查“字符串存在”挡不住回归
+    /// （把判断挪到 `save` 后面、或改成只记一条日志，字符串都还在）。
+    #[test]
+    fn set_config_rejects_oversized_custom_code_before_saving() {
+        let src = include_str!("commands.rs");
+        let body = source_fn(src, "pub fn set_config<R: Runtime>(");
+        let check = body
+            .find("config::oversized_custom_code(&next)")
+            .expect("set_config 必须检查自定义代码上限（唯一收口点）");
+        let save = body
+            .find("cfg.save(&path)")
+            .expect("set_config 必须写盘（锚点存在才说明区间取对了）");
+        assert!(
+            check < save,
+            "上限检查必须在写盘**之前**（实为 check={check} save={save}）"
+        );
+        assert!(
+            body[check..].contains("return Err"),
+            "超限必须拒绝（return Err），不能只记日志或截断后继续保存"
         );
     }
 

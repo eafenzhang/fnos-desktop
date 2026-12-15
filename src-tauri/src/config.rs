@@ -851,6 +851,37 @@ const MAX_WALLPAPER_NAME_LEN: usize = 256;
 /// 超限时 `injector` 打一行日志并**跳过**这一项（不 panic、不截断）。
 pub const MAX_WALLPAPER_BYTES: usize = 8 * 1024 * 1024;
 
+/// 自定义 CSS / JS **单键**的大小上限（256 KiB）。
+///
+/// 为什么有上限：`local` 段是原样进初始化脚本的（`injector::payload_json_string` 里的
+/// `"local":`），而脚本按指纹在内存里缓存、每次建窗都要被 WebView2 解析一遍。
+/// 这两个键又是**唯一由用户提供、会在页面里执行的代码**：粘一份 10 MiB 的包，
+/// 结果是每次导航都装配 / 缓存一个 10 MiB 的字符串，而且没有任何提示。
+///
+/// 选 256 KiB 的理由：真实的自定义 CSS / JS 几乎都在几 KiB 量级（整份上游
+/// `content-script.js` 才 112 KiB）；256 KiB 已经是“手写不可能撞到、粘贴巨型包必然撞到”的分界。
+///
+/// 超限的处置分两层，与壁纸一致：
+/// - **写盘路径**（`set_config`）直接 `Err`，不让用户以为已保存；
+/// - **手改 config.json 的读盘路径**不在 `normalize()` 里静默截断（截断会切出语法残缺的
+///   JS/CSS），而是保留原值并在消费侧由注入载荷体量自己承受——已知限制里写清楚。
+pub const MAX_CUSTOM_CODE_BYTES: usize = 256 * 1024;
+
+/// 返回第一个超限的自定义代码：`Some(("customCssCode"|"customJsCode", 实际字节数))`。
+///
+/// 字节数用 `len()`（UTF-8 字节）而不是字符数：载荷按字节增长，控制的是字节。
+pub fn oversized_custom_code(cfg: &Config) -> Option<(&'static str, usize)> {
+    let css = cfg.local.custom_css_code.len();
+    if css > MAX_CUSTOM_CODE_BYTES {
+        return Some(("customCssCode", css));
+    }
+    let js = cfg.local.custom_js_code.len();
+    if js > MAX_CUSTOM_CODE_BYTES {
+        return Some(("customJsCode", js));
+    }
+    None
+}
+
 /// 登录壁纸允许的扩展名（小写规范形式）：`png` / `jpg` / `jpeg` / `webp`。
 ///
 /// 与设置窗的壁纸文件输入一致（`ui/settings/settings.html` 的 `#wallpaperFile` 的
@@ -3117,6 +3148,55 @@ mod tests {
     #[test]
     fn wallpaper_size_cap_is_eight_mib() {
         assert_eq!(MAX_WALLPAPER_BYTES, 8 * 1024 * 1024);
+    }
+
+    /// 自定义 CSS / JS 的单键上限：边界必须精确（上限本身通过、上限 +1 字节拒绝）。
+    #[test]
+    fn custom_code_cap_is_exact_at_the_boundary() {
+        assert_eq!(MAX_CUSTOM_CODE_BYTES, 256 * 1024);
+        let mut c = Config::default();
+        assert_eq!(oversized_custom_code(&c), None, "默认空串必然合法");
+
+        // 恰好等于上限：通过（“超过”才是超限，与常规「≤上限」语义一致）
+        c.local.custom_css_code = "x".repeat(MAX_CUSTOM_CODE_BYTES);
+        assert_eq!(oversized_custom_code(&c), None);
+
+        // 多 1 字节：报 CSS，且报的是**字节数**（不是字符数）
+        c.local.custom_css_code = "x".repeat(MAX_CUSTOM_CODE_BYTES + 1);
+        assert_eq!(
+            oversized_custom_code(&c),
+            Some(("customCssCode", MAX_CUSTOM_CODE_BYTES + 1))
+        );
+
+        // 两个键独立：CSS 合法时 JS 超限必须照样报 JS
+        c.local.custom_css_code = String::new();
+        c.local.custom_js_code = "y".repeat(MAX_CUSTOM_CODE_BYTES + 1);
+        assert_eq!(
+            oversized_custom_code(&c),
+            Some(("customJsCode", MAX_CUSTOM_CODE_BYTES + 1))
+        );
+
+        // 多字节字符按 UTF-8 字节计：一个汉字 3 字节，而不是 1
+        c.local.custom_js_code = "汉".repeat(MAX_CUSTOM_CODE_BYTES / 3 + 1);
+        assert_eq!(
+            oversized_custom_code(&c),
+            Some(("customJsCode", (MAX_CUSTOM_CODE_BYTES / 3 + 1) * 3))
+        );
+    }
+
+    /// `normalize()` **不得**静默截断自定义代码：截断会切出语法残缺的 JS/CSS，
+    /// 用户看到的是“设置了却没生效”而不是一条错误。超限的处置只在写盘路径拒绝。
+    #[test]
+    fn normalize_never_truncates_custom_code() {
+        let mut c = Config::default();
+        c.local.custom_js_code = "z".repeat(MAX_CUSTOM_CODE_BYTES + 10);
+        let before = c.local.custom_js_code.len();
+        c.normalize();
+        assert_eq!(c.local.custom_js_code.len(), before, "normalize 不得截断");
+        assert!(
+            oversized_custom_code(&c).is_some(),
+            "超限状态保留给写盘路径拒"
+        );
     }
 
     // ---- BE-2：47 键「生效通道」表的锁（L1–L3）----

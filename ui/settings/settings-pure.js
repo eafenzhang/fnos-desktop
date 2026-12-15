@@ -264,3 +264,45 @@ export function stripDataUrl(dataUrl) {
   if (comma < 0 || !s.slice(0, comma).includes(';base64')) return null;
   return s.slice(comma + 1);
 }
+
+// ---------- 自定义代码上限 ----------
+
+/** 自定义 CSS / JS 的配置路径（宿主对这两个键有单键字节上限）。 */
+export const CUSTOM_CODE_PATHS = ['local.customCssCode', 'local.customJsCode'];
+
+/** 是否是需要查上限的自定义代码键。 */
+export function isCustomCodePath(path) {
+  return CUSTOM_CODE_PATHS.includes(String(path || ''));
+}
+
+/**
+ * 字符串的 UTF-8 字节数。
+ *
+ * **不能用 `String.length`**：那是 UTF-16 码元数。上限是 Rust 侧按 `str::len()`（UTF-8
+ * 字节）判的，中文注释一多，`length` 会比字节数小近 3 倍——设置页放行、`set_config`
+ * 拒绝，用户看到的是「改了没保存」而不是「超了」。按码点遍历，代理对算一个码点。
+ */
+export function utf8ByteLength(text) {
+  const s = String(text == null ? '' : text);
+  let bytes = 0;
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x80) bytes += 1;
+    else if (cp < 0x800) bytes += 2;
+    else if (cp < 0x10000) bytes += 3;
+    else bytes += 4;
+  }
+  return bytes;
+}
+
+/**
+ * 自定义代码是否超限。
+ *
+ * `maxBytes <= 0`（宿主没下发 / 老版本宿主）时一律放行——真正收口的是 Rust 的
+ * `set_config`，这里只是省掉一趟「传几百 KB 过去再被拒」的 IPC。
+ */
+export function customCodeTooLarge(text, maxBytes) {
+  const max = Number(maxBytes);
+  if (!Number.isFinite(max) || max <= 0) return false;
+  return utf8ByteLength(text) > max;
+}

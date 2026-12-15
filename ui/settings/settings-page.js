@@ -15,8 +15,10 @@ import * as api from './bridge.js';
 // 代码要直接调它们（`export *` 只负责让 `page.xxx` 这个公开面保持不变）。
 import {
   CERT_HINT_TEXT,
+  customCodeTooLarge,
   formatBytes,
   formatSpeed,
+  isCustomCodePath,
   isPrivateHost,
   matchesSetting,
   nasProfileKey,
@@ -431,6 +433,12 @@ export function renderConfig(view) {
     } else if (kind === 'number' || kind === 'text' || kind === 'textarea') {
       const next = value == null ? '' : String(value);
       if (el.value !== next) el.value = next;
+      // 自定义代码的两个 textarea 先把上限写进 title：用户粘贴前就能看到，而不是等被拒。
+      // 数值依旧只从宿主下发处取（`config::MAX_CUSTOM_CODE_BYTES`），页面不复制常量。
+      if (kind === 'textarea' && isCustomCodePath(path)) {
+        const maxCode = view.meta ? view.meta.maxCustomCodeBytes : 0;
+        if (Number(maxCode) > 0) el.title = `上限 ${formatBytes(maxCode)}`;
+      }
     }
   }
   // 登录壁纸的当前文件名（local.loginWallpaperFileName；null = 未设置）
@@ -1648,6 +1656,19 @@ function bindControls() {
           if (Number.isFinite(min)) v = Math.max(min, v);
           if (Number.isFinite(max)) v = Math.min(max, v);
           value = v;
+        }
+        // 自定义 CSS / JS：先自查字节上限再走 IPC。上限的唯一来源是宿主的
+        // `config::MAX_CUSTOM_CODE_BYTES`（随 `meta` 下发）；超出时**不保存**并回显已存值，
+        // 与宿主的拒绝语义一致（宿主拒绝时也是“什么都没变”）。
+        if (isCustomCodePath(path)) {
+          const maxCode = state.config && state.config.meta
+            ? state.config.meta.maxCustomCodeBytes
+            : 0;
+          if (customCodeTooLarge(value, maxCode)) {
+            notice(`自定义代码超过 ${formatBytes(maxCode)} 上限，未保存`, true);
+            renderConfig(state.config);
+            return;
+          }
         }
         commit(path, value);
       });
