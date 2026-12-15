@@ -47,8 +47,16 @@ fn main() {
     //
     // release 没有控制台（R9），结论同时经 `flog!` 落盘到 `config_dir()/app.log`。
     if selftest::requested(&launch_args) {
-        let code = selftest::run(selftest::requested_name(&launch_args).as_deref());
-        std::process::exit(code);
+        let name = selftest::requested_name(&launch_args);
+        // 真机（GUI）用例要建 webview，不能在 tauri 初始化之前跑——留给 setup 里的
+        // `run_gui` 分支（它自己也负责在结论出来之后退出）。
+        let is_gui = name
+            .as_deref()
+            .and_then(selftest::fixture_whitelisted)
+            .is_some();
+        if !is_gui {
+            std::process::exit(selftest::run(name.as_deref()));
+        }
     }
 
     // 证书 / 页面代理必须作为**进程级** WebView2 参数，在任何 Webview 创建之前设置：
@@ -98,6 +106,21 @@ fn main() {
             // （`0x80070005`），于是托盘的结论被前面的错误挡住——无法判定「托盘到底能不能用」。
             // 这个开关把托盘单独拎出来测，结果写 app.log，退出码 0=托盘可用 / 4=不可用。
             // 它不改变任何正常启动路径的行为（只有显式传参才走）。
+            // ── 真机自检：`--selftest inject-live` / `--selftest third-party-no-inject`。
+            //
+            // 到这里 app 已经建好（所以能建 webview），但**不建主窗口、不装托盘**：
+            // 只用一段隐藏 webview 跑注入闸门的 E2E，结论写日志后由自检线程退出进程。
+            // 因此它也不会去碰用户的标签会话、托盘状态或 config.json。
+            if let Some(case) = selftest::requested_name(&launch_args) {
+                if selftest::fixture_whitelisted(&case).is_some() {
+                    let code = selftest::run_gui(app.handle(), &case);
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                    return Ok(()); // 让出 setup：等自检线程读到结论并退出
+                }
+            }
+
             if std::env::args().any(|a| a == "--tray-only") {
                 let code = match tray::install(app.handle()) {
                     Ok(()) => {

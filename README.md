@@ -277,10 +277,15 @@ node tools/check-licenses.mjs   # 依赖许可证门禁（逐个判定依赖的�
 - **自检开关 `--selftest`**：不开窗口就能跑的四条判据——载荷装配（必备段齐全 /
   不泄漏 `homeUrl`/`nasUrl` / 自定义代码确实进了载荷）、注入闸门判定表（飞牛域名族放行、
   仿冒域名与未配置 origin 拒绝）、配置往返与 `normalize` 幂等、自定义代码上限边界。
-  `--selftest list` 列全表，`--selftest all` 全跑；退出码 **0=通过 / 4=失败 /
-  5=用例不存在或需要真机**。release 版没有控制台，结论看 `app.log`。
-  「真导航」类三条（注入生效 / 第三方站不注入 / 飞牛域名族真页面放行）**尚未实现**，
-  它们需要 WebView2 与本地 HTTP 夹具，现状记在 `src-tauri/src/selftest.rs` 的模块头。
+  `--selftest list` 列全表，`--selftest all` 只跑纯判据（不开窗口）；退出码
+  **0=通过 / 4=失败 / 5=用例不存在或尚未实现**。release 版没有控制台，结论看 `app.log`。
+- **注入 E2E 自检**：`--selftest inject-live`（白名单内的本地页面 → 闸门放行、
+  `window.__FNOS_SHELL__` 有值且 assets 非空）与 `--selftest third-party-no-inject`
+  （未放行的页面 → 闸门拒绝、`window.__FNOS_SHELL__` 不存在）。两者用进程内 HTTP 夹具
+  导航一段**隐藏**的 webview（不建主窗口、不装托盘、不碰 config.json 与标签会话），
+  结论经既有的「页面标题」通道读回，不需要给页面任何 IPC 授权。
+  `--selftest fnos-domain-live`（飞牛域名族真页面放行）仍需一台可解析的 `*.fnos.net`
+  测试主机，尚未实现（返回 5）。
 
 ## 合规
 
