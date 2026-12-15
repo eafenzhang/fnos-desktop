@@ -21,7 +21,19 @@ test('工作区换行：受 git 跟踪的文本文件必须是 LF（不要提交
   // 覆盖范围：本文本文件所在的仓库根下，所有 .rs/.js/.mjs/.json/.toml/.yml/.md/.html/.css
   // 的**工作区**字节。跳过 vendored（`-text`，本来就要求字节精确）与构建产物。
   const root = new URL('../', import.meta.url);
-  const SKIP = ['src-tauri/assets/', '.ref/', 'node_modules/', 'src-tauri/target/', '_spike_tauri/'];
+  // 跳过 vendored（`-text`）、构建产物，以及**被 gitignore 忽略的工具 / 过程产物**
+  // （`.superpowers/` SDD 记录、`.mimosa/`、`.playwright-mcp/` 会话状态）：这些不是
+  // 入库内容，本用例挡的是「入库文件的 CRLF 噪音」，不该被本地草稿拖红。
+  const SKIP = [
+    'src-tauri/assets/',
+    '.ref/',
+    'node_modules/',
+    'src-tauri/target/',
+    '_spike_tauri/',
+    '.superpowers/',
+    '.mimosa/',
+    '.playwright-mcp/',
+  ];
   const EXT = ['.rs', '.js', '.mjs', '.json', '.toml', '.yml', '.yaml', '.html', '.css', '.nsh', '.ps1', '.md'];
   const offenders = [];
   const walk = (dirUrl, rel) => {
