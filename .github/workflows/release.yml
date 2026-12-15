@@ -5,9 +5,10 @@
 # - push 标签 v*：测试 → 构建 → 创建 GitHub Release 并上传 NSIS 安装包 —— 这就是「发布新版本」。
 #   （tauri-action 的 tagName 为空时不建 Release，只构建——同一份 job 承载两条线。）
 #
-# 为什么测试要进 CI：本仓有 191 项 Rust 单测（源码 192 个 `#[test]`，1 个 `#[ignore]`）
-# + 241 项前端契约测试（含大量「源码级锁」，锁的是跨语言常量、授权面、注入段序这类
-# **编译期看不出来**的不变式；数字随改动增长，以 `cargo test` / `node --test` 实测为准）。
+# 为什么测试要进 CI：Rust 单测与前端契约测试都会拦住发版（含大量「源码级锁」，锁的是
+# 跨语言常量、授权面、注入段序这类**编译期看不出来**的不变式）。
+# 数字**不写死在这里**——随每次改动增长，以 `cargo test` / `npm test` 实测为准
+# （2026-12-15 实测：Rust 207 passed + 1 ignored，前端 247 passed）。
 # 此前它们只在本地跑，
 # 发版靠 `git tag && git push` 直接出包——测试红了也照样发。测试 job 失败会直接拦住
 # 后面的 build job（`needs: test`），发版流程因此有了一道真正的门。
@@ -42,7 +43,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -67,6 +68,14 @@ jobs:
       - name: Rust lint (clippy)
         working-directory: src-tauri
         run: cargo clippy --all-targets --locked -- -D warnings
+
+      # 格式门禁：2026-12-15 一次性收口（170 处 diff / 7 个文件）后新增。
+      # 不设门禁时格式会一路漂移，而格式漂移直接毁掉 review 与 blame——本仓最怕
+      # 的那种 diff（`tests/line-endings.test.mjs` 注释里记过 16019 行假改动）。
+      # 只是检查，不自动改写：本地跑 `cargo fmt` 修，CI 只负责红给你看。
+      - name: Rust format check (rustfmt)
+        working-directory: src-tauri
+        run: cargo fmt --all --check
 
   build:
     needs: test

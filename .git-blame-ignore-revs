@@ -1,0 +1,18 @@
+# 让 `git blame` 跳过「纯格式化」提交，保住 blame 的可读性。
+#
+# 为什么需要这份文件：本仓对 diff 噪音极敏感——`tests/line-endings.test.mjs` 的注释
+# 里记着实测事故：一次 CRLF 污染让 `commands.rs` 显示 16019 行改动而真实改动只有
+# 246 行，review 与 blame 全部失效。一次全仓 `cargo fmt` 收口有同样的杀伤力
+# （7 个文件 / 962 行增删），但它本身是必要的：有了它才能在 CI 里开
+# `cargo fmt --check` 硬门禁，从此不再漂移。
+#
+# 用法（每人本地配一次，仓库级配置无法分发）：
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+# 或在命令行临时跳过：
+#   git blame --ignore-revs-file .git-blame-ignore-revs <file>
+#
+# 规矩：**只登记纯格式化的提交**。任何同时改了逻辑的提交都不许进这个文件，否则
+# blame 会静默隐藏真实改动。追加时写一行 hash + 一行说明（Git 忽略 # 注释）。
+
+# style(src-tauri): 全仓 cargo fmt 收口（纯格式化，零行为变化）
+f51bda4ca3d71bc9aea867fe6683ccdd047f82a5
